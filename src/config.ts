@@ -60,6 +60,16 @@ export interface ServerConfig {
   oauthAudience?: string;
   /** Optional public HTTPS origin for RFC 9728 protected resource metadata. */
   publicUrl?: string;
+  /** Must be true ONLY when an upstream reverse proxy verifies JWT signatures. */
+  trustProxyJwt: boolean;
+  /** Optional explicit CORS origin (no wildcard '*' emitted by default). */
+  corsOrigin?: string;
+  /** When false (default), blocks creating/promoting prompts directly to 'production'. */
+  allowProductionWrites: boolean;
+  /** When true (default), redacts common secrets from tool outputs and errors. */
+  redactSecrets: boolean;
+  /** Maximum response size in characters before truncation (OWASP LLM10). */
+  maxResponseChars: number;
   /** Per-client HTTP rate limit in requests per minute. */
   rateLimitRpm: number;
   /** Consecutive Langfuse API failures before opening the circuit breaker. */
@@ -240,6 +250,14 @@ export function loadConfig(
     publicUrl: env.MCP_PUBLIC_URL?.trim()
       ? validateUrl(env.MCP_PUBLIC_URL, "MCP_PUBLIC_URL")
       : undefined,
+    trustProxyJwt: parseBoolean(env.MCP_TRUST_PROXY_JWT, false),
+    corsOrigin: env.MCP_CORS_ORIGIN?.trim() || undefined,
+    allowProductionWrites: parseBoolean(env.MCP_ALLOW_PRODUCTION_WRITES, false),
+    redactSecrets: parseBoolean(env.MCP_REDACT_SECRETS, true),
+    maxResponseChars: Math.max(
+      4000,
+      parsePositiveInt(env.MCP_MAX_RESPONSE_CHARS, 64_000, "MCP_MAX_RESPONSE_CHARS")
+    ),
     rateLimitRpm: Math.max(
       1,
       parsePositiveInt(env.MCP_RATE_LIMIT_RPM, 120, "MCP_RATE_LIMIT_RPM")

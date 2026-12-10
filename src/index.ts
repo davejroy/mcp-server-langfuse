@@ -74,10 +74,11 @@ async function startHttp(
     oauthAudience: config.oauthAudience,
     publicUrl: config.publicUrl,
     httpPath: config.httpPath,
+    trustProxyJwt: config.trustProxyJwt,
   };
 
   const httpServer = http.createServer(async (req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
+    if (config.corsOrigin) { res.setHeader("Access-Control-Allow-Origin", config.corsOrigin); }
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
     res.setHeader(
       "Access-Control-Allow-Headers",

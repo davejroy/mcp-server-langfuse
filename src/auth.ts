@@ -3,10 +3,11 @@
  * helpers for remote Streamable HTTP MCP clients (ChatGPT, Codex, Claude Code).
  */
 
+import crypto from "node:crypto";
 import type http from "node:http";
 
 export interface HttpAuthConfig {
-  /** Static Bearer token (optional). */
+  /** Static Bearer token (optional, compared in constant time). */
   authToken?: string;
   /** OAuth 2.1 Authorization Server issuer URL (e.g. Authentik / Auth0 / Okta). */
   oauthIssuer?: string;
@@ -16,12 +17,33 @@ export interface HttpAuthConfig {
   publicUrl?: string;
   /** MCP endpoint path (e.g. /mcp). */
   httpPath: string;
+  /**
+   * Must be explicitly set to true ONLY when a trusted reverse proxy / IdP
+   * (e.g. Authentik, Cloudflare Access, Traefik ForwardAuth) cryptographically
+   * verifies JWT signatures before forwarding requests to this server.
+   * Defaults to false (fail-closed) to prevent forged unsigned JWTs.
+   */
+  trustProxyJwt?: boolean;
+}
+
+/**
+ * Constant-time string comparison to prevent timing side-channel attacks on
+ * static Bearer tokens.
+ */
+export function timingSafeTokenEqual(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) {
+    // Compare against expected anyway to avoid leaking length via fast exit
+    crypto.timingSafeEqual(b, b);
+    return false;
+  }
+  return crypto.timingSafeEqual(a, b);
 }
 
 /**
  * Builds the RFC 9728 `/.well-known/oauth-protected-resource` JSON document
- * so ChatGPT and Codex can discover the configured OAuth 2.1 Authorization Server
- * (supporting CIMD / DCR flows).
+ * so ChatGPT and Codex can discover the configured OAuth 2.1 Authorization Server.
  */
 export function buildProtectedResourceMetadata(
   config: HttpAuthConfig
@@ -49,13 +71,11 @@ export function buildWwwAuthenticateHeader(config: HttpAuthConfig): string {
 }
 
 /**
- * Validates incoming Bearer credentials against either a configured static
- * `MCP_AUTH_TOKEN` or (when `MCP_OAUTH_ISSUER` is configured) a JWT whose
- * `iss`, `exp`, and optional `aud` claims match.
- *
- * Note: For full cryptographic JWKS verification in production, terminate OAuth
- * JWT validation at your reverse proxy / identity provider (e.g. Authentik,
- * Cloudflare Access, or Traefik ForwardAuth) in front of this service.
+ * Validates incoming Bearer credentials.
+ * - Static `MCP_AUTH_TOKEN` is checked with constant-time comparison.
+ * - OAuth JWT claim checks are ONLY accepted when `trustProxyJwt` is explicitly
+ *   enabled (indicating an upstream reverse proxy already verified the JWT
+ *   signature); otherwise OAuth Bearer tokens fail closed.
  */
 export function verifyHttpAuth(
   req: http.IncomingMessage,
@@ -80,11 +100,11 @@ export function verifyHttpAuth(
     return { authorized: false, clientKey: remoteIp };
   }
 
-  if (config.authToken && token === config.authToken) {
+  if (config.authToken && timingSafeTokenEqual(token, config.authToken)) {
     return { authorized: true, clientKey: `bearer:${remoteIp}` };
   }
 
-  if (config.oauthIssuer) {
+  if (config.oauthIssuer && config.trustProxyJwt) {
     const claims = decodeJwtPayload(token);
     if (!claims) return { authorized: false, clientKey: remoteIp };
 
@@ -92,7 +112,7 @@ export function verifyHttpAuth(
     const actualIssuer =
       typeof claims.iss === "string" ? claims.iss.replace(/\/+$/, "") : "";
     const nowSec = Math.floor(Date.now() / 1000);
-    const expOk = typeof claims.exp !== "number" || claims.exp > nowSec;
+    const expOk = typeof claims.exp === "number" && claims.exp > nowSec;
     const audOk =
       !config.oauthAudience ||
       claims.aud === config.oauthAudience ||

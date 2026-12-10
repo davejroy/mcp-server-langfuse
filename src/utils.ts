@@ -1,4 +1,5 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { redactSecrets, serializeSafePayload } from "./security.js";
 
 /**
  * Valid Langfuse mustache variable name: starts with a letter, followed by
@@ -15,16 +16,10 @@ export const MULTILINE_VARIABLE_REGEX = /{{[^}]*\n[^}]*}}/g;
 /** Matches unclosed opening mustache braces. */
 export const UNCLOSED_VARIABLE_REGEX = /{{(?![^{]*}})/g;
 
-/**
- * Checks whether a candidate variable name conforms to Langfuse naming rules.
- */
 export function isValidVariableName(variable: string): boolean {
   return VARIABLE_REGEX.test(variable.trim());
 }
 
-/**
- * Extracts unique, valid mustache variable names from a prompt template string.
- */
 export function extractVariables(mustacheString: string): string[] {
   const matches = Array.from(mustacheString.matchAll(MUSTACHE_REGEX))
     .map((match) => match[1].trim())
@@ -38,10 +33,6 @@ export interface TemplateLintResult {
   warnings: string[];
 }
 
-/**
- * Lints a Langfuse prompt template (text or serialized chat messages) for common
- * authoring mistakes such as unclosed braces or multiline variables.
- */
 export function lintPromptTemplate(template: string): TemplateLintResult {
   const warnings: string[] = [];
   const multilineMatches = template.match(MULTILINE_VARIABLE_REGEX);
@@ -64,10 +55,6 @@ export function lintPromptTemplate(template: string): TemplateLintResult {
   };
 }
 
-/**
- * Executes an async mapper over `items` with a bounded concurrency limit to
- * avoid saturating a self-hosted Langfuse API with N+1 parallel bursts.
- */
 export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
@@ -92,10 +79,6 @@ export async function mapWithConcurrency<T, R>(
   return results;
 }
 
-/**
- * Resolves a bounded ISO-8601 time range, defaulting to the last `defaultHours`
- * hours when callers omit `fromTimestamp` so Langfuse queries stay fast.
- */
 export function resolveTimeRange(
   fromTimestamp?: string,
   toTimestamp?: string,
@@ -110,30 +93,39 @@ export function resolveTimeRange(
 }
 
 /**
- * Formats a successful MCP tool result as pretty-printed JSON text.
+ * Formats a successful MCP tool result with secret redaction and response size
+ * bounding to mitigate OWASP LLM02 (Sensitive Info Disclosure) and LLM10 (DoS).
  */
-export function okResult(payload: unknown): CallToolResult {
+export function okResult(
+  payload: unknown,
+  options: { redact?: boolean; maxChars?: number } = {}
+): CallToolResult {
   return {
     content: [
       {
         type: "text",
-        text: JSON.stringify(payload, null, 2),
+        text: serializeSafePayload(payload, {
+          redact: options.redact ?? true,
+          maxChars: options.maxChars ?? 64_000,
+        }),
       },
     ],
   };
 }
 
 /**
- * Formats an MCP tool error result with a clean diagnostic message.
+ * Formats an MCP tool error result with secret redaction and length bounding so
+ * upstream error responses never leak credentials or stack dumps.
  */
 export function errorResult(context: string, error: unknown): CallToolResult {
-  const message =
+  const raw =
     error instanceof Error ? error.message : String(error ?? "Unknown error");
+  const safeMessage = redactSecrets(raw).slice(0, 1000);
   return {
     content: [
       {
         type: "text",
-        text: `${context}: ${message}`,
+        text: `${context}: ${safeMessage}`,
       },
     ],
     isError: true,
