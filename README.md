@@ -4,6 +4,22 @@ An enhanced Model Context Protocol (MCP) server for **self-hosted and Cloud Lang
 
 > **Note on Langfuse's built-in MCP server:** Newer Langfuse deployments also include a built-in MCP endpoint at `<LANGFUSE_BASEURL>/api/public/mcp`. This custom server remains ideal when you want local `stdio` access, self-hosted Docker/VPS Streamable HTTP hosting with custom Bearer auth, AI Gateway diagnostics (`check-ai-gateway`), or opinionated automations like `promote-trace-to-dataset` and `audit-langfuse-health`.
 
+## 60-Second Guided Setup (Docker — Recommended)
+
+New to MCP or self-hosting? Run the interactive installer—it prompts for your Langfuse URL and API keys (hidden input), detects internal/self-signed TLS certificates, generates a secure `MCP_AUTH_TOKEN`, builds the container, and runs all 5 startup health/TLS checks automatically:
+
+```bash
+git clone https://github.com/davejroy/mcp-server-langfuse.git
+cd mcp-server-langfuse
+./scripts/install.sh
+```
+
+To re-run the verification checks at any time (works with `.env` or `infisical run`):
+
+```bash
+./scripts/smoke-test.sh
+```
+
 ## Tool Catalog (16 Tools + Native MCP Prompts)
 
 | Category | Tools / Capabilities | Purpose |
