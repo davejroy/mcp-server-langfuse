@@ -1,107 +1,75 @@
-> **This repository is replaced by the Langfuse MCP server.** The Langfuse MCP server is built into Langfuse at `https://cloud.langfuse.com/api/public/mcp`, with the same path on the US, Japan, HIPAA and self-hosted deployments. It covers prompts, traces and observations, scores, datasets and experiments, evaluators and annotation queues, with read and write tools. Setup: <https://langfuse.com/docs/api-and-data-platform/features/mcp-server>
+# Langfuse MCP Server (`mcp-server-langfuse`)
 
-# Langfuse Prompt Management MCP Server
+An enhanced Model Context Protocol (MCP) server for **self-hosted and Cloud Langfuse** deployments. It extends the original prompt-only MCP server with full prompt lifecycle automation, bounded trace/observation observability, daily cost/usage analytics, evaluation scoring, trace-to-dataset regression pipelines, self-hosted AI Gateway diagnostics, and dual **`stdio` + Streamable HTTP** transports for **Claude Desktop, Claude Code, OpenAI Codex, and ChatGPT**.
 
-[Model Context Protocol](https://github.com/modelcontextprotocol) (MCP) Server for [Langfuse Prompt Management](https://langfuse.com/docs/prompts/get-started). This server allows you to access and manage your Langfuse prompts through the Model Context Protocol.
+> **Note on Langfuse's built-in MCP server:** Newer Langfuse deployments also include a built-in MCP endpoint at `<LANGFUSE_BASEURL>/api/public/mcp`. This custom server remains ideal when you want local `stdio` access, self-hosted KVM4/Docker Streamable HTTP hosting with custom Bearer auth, AI Gateway diagnostics (`check-ai-gateway`), or opinionated automations like `promote-trace-to-dataset` and `audit-langfuse-health`.
 
-## Demo
+## Tool Catalog (16 Tools + Native MCP Prompts)
 
-Quick demo of Langfuse Prompts MCP in Claude Desktop (_unmute for voice-over explanations_):
+| Category | Tools / Capabilities | Purpose |
+| --- | --- | --- |
+| **Native MCP Prompts** | `prompts/list`, `prompts/get` | Cached, concurrency-bounded prompt discovery & variable compilation |
+| **Prompt Lifecycle** | `get-prompts`, `get-prompt`, `create-prompt`, `promote-prompt-label` | Filter by label/tag, inspect model `config` + lint warnings, create versions, promote/rollback labels |
+| **Observability** | `list-traces`, `get-trace`, `list-observations`, `list-sessions`, `get-session`, `get-daily-metrics` | Bounded-window trace/span/generation inspection, multi-turn sessions, daily cost & token metrics |
+| **Evaluations** | `create-score`, `list-scores`, `list-score-configs` | Attach `NUMERIC`/`CATEGORICAL`/`BOOLEAN` scores and inspect ScoreConfig schemas |
+| **Datasets** | `list-datasets`, `list-dataset-runs`, `promote-trace-to-dataset` | Turn production traces into regression test dataset items linked via `sourceTraceId` |
+| **Self-Hosted Ops** | `check-ai-gateway`, `audit-langfuse-health` | Verify self-hosted AI Gateway TLS/models and audit Langfuse config & telemetry hygiene |
 
-https://github.com/user-attachments/assets/61da79af-07c2-4f69-b28c-ca7c6e606405
-
-## Features
-
-### MCP Prompt
-
-This server implements the [MCP Prompts specification](https://modelcontextprotocol.io/docs/concepts/prompts) for prompt discovery and retrieval.
-
-- `prompts/list`: List all available prompts
-
-  - Optional cursor-based pagination
-  - Returns prompt names and their required arguments, limitation: all arguments are assumed to be optional and do not include descriptions as variables do not have specification in Langfuse
-  - Includes next cursor for pagination if there's more than 1 page of prompts
-
-- `prompts/get`: Get a specific prompt
-
-  - Transforms Langfuse prompts (text and chat) into MCP prompt objects
-  - Compiles prompt with provided variables
-
-### Tools
-
-To increase compatibility with other MCP clients that do not support the prompt capability, the server also exports tools that replicate the functionality of the MCP Prompts.
-
-- `get-prompts`: List available prompts
-
-  - Optional `cursor` parameter for pagination
-  - Returns a list of prompts with their arguments
-
-- `get-prompt`: Retrieve and compile a specific prompt
-  - Required `name` parameter: Name of the prompt to retrieve
-  - Optional `arguments` parameter: JSON object with prompt variables
-
-## Development
-
-```bash
-npm install
-
-# build current file
-npm run build
-
-# test in mcp inspector
-npx @modelcontextprotocol/inspector node ./build/index.js
-```
-
-## Usage
-
-### Step 1: Build
+## Build & Test
 
 ```bash
 npm install
 npm run build
+npm test
 ```
 
-### Step 2: Add the server to your MCP servers:
+## Client Setup
 
-#### Claude Desktop
+### 1. Claude Desktop (`stdio`)
+Copy `configs/claude-desktop.json` into your `claude_desktop_config.json` and replace `/ABSOLUTE/PATH/TO/mcp-server-langfuse` and your Langfuse credentials.
 
-Configure Claude for Desktop by editing `claude_desktop_config.json`
-
-```json
-{
-  "mcpServers": {
-    "langfuse": {
-      "command": "node",
-      "args": ["<absolute-path>/build/index.js"],
-      "env": {
-        "LANGFUSE_PUBLIC_KEY": "your-public-key",
-        "LANGFUSE_SECRET_KEY": "your-secret-key",
-        "LANGFUSE_BASEURL": "https://cloud.langfuse.com"
-      }
-    }
-  }
-}
+### 2. Claude Code (`stdio` or Streamable `http`)
+**Local stdio (CLI):**
+```bash
+claude mcp add --transport stdio langfuse \
+  -e LANGFUSE_PUBLIC_KEY="pk-lf-..." \
+  -e LANGFUSE_SECRET_KEY="sk-lf-..." \
+  -e LANGFUSE_BASEURL="https://langfuse.yourdomain.com" \
+  -- node /ABSOLUTE/PATH/TO/mcp-server-langfuse/build/src/index.js
 ```
 
-Make sure to replace the environment variables with your actual Langfuse API keys. The server will now be available to use in Claude Desktop.
+**Remote Streamable HTTP (KVM4 Docker):**
+```bash
+claude mcp add --transport http langfuse https://mcp-langfuse.yourdomain.com/mcp \
+  --header "Authorization: Bearer YOUR_MCP_AUTH_TOKEN"
+```
+You can also commit `configs/claude-code.mcp.json` as `.mcp.json` at a project root.
 
-#### Cursor
+### 3. OpenAI Codex (`stdio` or Streamable `http`)
+**CLI (stdio):**
+```bash
+codex mcp add langfuse \
+  --env LANGFUSE_PUBLIC_KEY="pk-lf-..." \
+  --env LANGFUSE_SECRET_KEY="sk-lf-..." \
+  --env LANGFUSE_BASEURL="https://langfuse.yourdomain.com" \
+  -- node /ABSOLUTE/PATH/TO/mcp-server-langfuse/build/src/index.js
+```
 
-Add new server to Cursor:
+**CLI (Streamable HTTP):**
+```bash
+codex mcp add langfuse --url https://mcp-langfuse.yourdomain.com/mcp
+```
+Or copy `configs/codex-config.toml` into `~/.codex/config.toml` (or `.codex/config.toml`).
 
-- Name: `Langfuse Prompts`
-- Type: `command`
-- Command:
-  ```bash
-  LANGFUSE_PUBLIC_KEY="your-public-key" LANGFUSE_SECRET_KEY="your-secret-key" LANGFUSE_BASEURL="https://cloud.langfuse.com" node absolute-path/build/index.js
-  ```
+### 4. ChatGPT (Custom MCP Server via Streamable HTTP)
+ChatGPT web requires an HTTPS Streamable HTTP endpoint. Deploy the included `Dockerfile` / `docker-compose.yml` on your KVM4 host behind TLS (Caddy, Nginx, Traefik, or Cloudflare Tunnel) and follow [`configs/chatgpt-mcp-setup.md`](configs/chatgpt-mcp-setup.md).
 
-## Limitations
+## Self-Hosted KVM4 + AI Gateway Notes
 
-The MCP Server is a work in progress and has some limitations:
+- Set `LANGFUSE_BASEURL` to your self-hosted Langfuse origin (e.g., `https://langfuse.yourdomain.com`).
+- Set `LANGFUSE_AI_GATEWAY_PUBLIC_URL` to your public HTTPS AI Gateway origin (not the Docker Compose default `http://localhost:3031`) and optionally `LANGFUSE_GATEWAY_KEY` so `check-ai-gateway` can verify `/openai/v1/models`.
+- Keep `LANGFUSE_CACHE_TTL_SECONDS=60` and `LANGFUSE_MAX_CONCURRENCY=5` to protect KVM4 CPU/RAM from prompt-list bursts.
 
-- Only prompts with a `production` label in Langfuse are returned
-- All arguments are assumed to be optional and do not include descriptions as variables do not have specification in Langfuse
-- List operations require fetching each prompt individually in the background to extract the arguments, this works but is not efficient
+## Contributing
 
-Contributions are welcome! Please open an issue or a PR ([repo](https://github.com/langfuse/mcp-server-langfuse)) if you have any suggestions or feedback.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for branching, Conventional Commits, testing, and PR guidelines.

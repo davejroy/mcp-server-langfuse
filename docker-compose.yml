@@ -1,0 +1,23 @@
+services:
+  mcp-server-langfuse:
+    build: .
+    container_name: mcp-server-langfuse
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3080:3080"
+    environment:
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+      LANGFUSE_BASEURL: ${LANGFUSE_BASEURL}
+      LANGFUSE_AI_GATEWAY_PUBLIC_URL: ${LANGFUSE_AI_GATEWAY_PUBLIC_URL:-}
+      LANGFUSE_GATEWAY_KEY: ${LANGFUSE_GATEWAY_KEY:-}
+      LANGFUSE_DEFAULT_LABEL: ${LANGFUSE_DEFAULT_LABEL:-production}
+      LANGFUSE_CACHE_TTL_SECONDS: ${LANGFUSE_CACHE_TTL_SECONDS:-60}
+      LANGFUSE_MAX_CONCURRENCY: ${LANGFUSE_MAX_CONCURRENCY:-5}
+      MCP_TRANSPORT: http
+      MCP_HTTP_HOST: 0.0.0.0
+      MCP_HTTP_PORT: 3080
+      MCP_HTTP_PATH: /mcp
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN}
+    mem_limit: 256m
+    cpus: 0.5
