@@ -2,7 +2,7 @@
 
 ChatGPT connects to custom MCP servers over **Streamable HTTP** (HTTPS). Local `stdio` servers cannot be reached directly from ChatGPT web.
 
-## 1. Run the server in Streamable HTTP mode on your KVM4 host
+## 1. Run the server in Streamable HTTP mode on your host
 
 Use the included `docker-compose.yml` or start directly:
 

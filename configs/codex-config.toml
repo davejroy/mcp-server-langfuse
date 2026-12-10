@@ -14,7 +14,7 @@ LANGFUSE_AI_GATEWAY_PUBLIC_URL = "https://gateway.yourdomain.com"
 LANGFUSE_DEFAULT_LABEL = "production"
 MCP_TRANSPORT = "stdio"
 
-# Option B: Remote Streamable HTTP transport (KVM4 Docker deployment)
+# Option B: Remote Streamable HTTP transport (Self-hosted Docker / VPS deployment)
 # [mcp_servers.langfuse]
 # url = "https://mcp-langfuse.yourdomain.com/mcp"
 # bearer_token_env_var = "MCP_AUTH_TOKEN"

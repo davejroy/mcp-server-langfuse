@@ -955,7 +955,7 @@ export function createLangfuseMcpServer(
           );
         } else if (config.aiGatewayPublicUrl.includes("localhost")) {
           recommendations.push(
-            "LANGFUSE_AI_GATEWAY_PUBLIC_URL points to localhost. Replace it with your public HTTPS gateway origin on KVM4 so remote agents can route through it."
+            "LANGFUSE_AI_GATEWAY_PUBLIC_URL points to localhost. Replace it with your public HTTPS gateway origin so remote agents can route through it."
           );
         }
         if (recommendations.length === 0) {

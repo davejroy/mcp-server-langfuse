@@ -34,7 +34,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/davejroy/mcp-server-langfuse.git"
+    "url": "https://github.com/langfuse/mcp-server-langfuse.git"
   },
   "keywords": [
     "langfuse",
@@ -47,6 +47,6 @@
     "codex",
     "chatgpt"
   ],
-  "author": "davejroy (forked from marcklingen/langfuse)",
+  "author": "marcklingen",
   "license": "MIT"
 }

@@ -18,7 +18,8 @@ Thanks for contributing! These guidelines keep the repository easy to review, sa
 ## Local Development Workflow
 
 ```bash
-git clone https://github.com/davejroy/mcp-server-langfuse.git
+git clone https://github.com/<your-username>/mcp-server-langfuse.git
+git remote add upstream https://github.com/langfuse/mcp-server-langfuse.git
 cd mcp-server-langfuse
 npm install
 cp .env.example .env
