@@ -1,8 +1,10 @@
-# Langfuse MCP Server (`mcp-server-langfuse`)
+# Langfuse MCP Server (`@davejroy/mcp-server-langfuse`)
 
-An enhanced Model Context Protocol (MCP) server for **self-hosted and Cloud Langfuse** deployments. It extends the original prompt-only MCP server with full prompt lifecycle automation, bounded trace/observation observability, daily cost/usage analytics, evaluation scoring, trace-to-dataset regression pipelines, self-hosted AI Gateway diagnostics, and dual **`stdio` + Streamable HTTP** transports for **Claude Desktop, Claude Code, OpenAI Codex, and ChatGPT**.
+A standalone Model Context Protocol (MCP) server for **self-hosted and Cloud Langfuse** deployments. It runs locally over `stdio` for Claude Desktop, Claude Code and Codex, or as a self-hosted **Streamable HTTP** service with your own Bearer or OAuth 2.1 auth for ChatGPT and remote agents. On top of prompt management it adds bounded trace and observation reads, daily cost metrics, scoring, trace-to-dataset regression pipelines, AI Gateway diagnostics, and a set of agentic governance tools (anomaly detection, spend forecasting, policy scans, SHA-384 hash-chained audit logging, human-in-the-loop write approvals).
 
-> **Note on Langfuse's built-in MCP server:** Newer Langfuse deployments also include a built-in MCP endpoint at `<LANGFUSE_BASEURL>/api/public/mcp`. This custom server remains ideal when you want local `stdio` access, self-hosted Docker/VPS Streamable HTTP hosting with custom Bearer auth, AI Gateway diagnostics (`check-ai-gateway`), or opinionated automations like `promote-trace-to-dataset` and `audit-langfuse-health`.
+> **About the original repository.** This project started as a fork of [`langfuse/mcp-server-langfuse`](https://github.com/langfuse/mcp-server-langfuse) by Marc Klingen and the Langfuse team. Langfuse archived that repository on 2026-11-26 in favor of the MCP server built into Langfuse at `<LANGFUSE_BASEURL>/api/public/mcp` ([docs](https://langfuse.com/docs/api-and-data-platform/features/mcp-server)). This fork continues as an independent project under the same MIT license.
+>
+> **When to use which.** Use Langfuse's built-in endpoint when you want Langfuse's own, officially maintained tool set over HTTPS with a project API key. Use this server when you need local `stdio` transport, a self-hosted HTTP endpoint with your own auth token, OAuth 2.1 or allowlisted hosts, `check-ai-gateway` for a self-hosted AI Gateway, or the governance and audit tooling. The two can run side by side.
 
 ## 60-Second Guided Setup (Docker — Recommended)
 
@@ -20,16 +22,31 @@ To re-run the verification checks at any time (works with `.env` or `infisical r
 ./scripts/smoke-test.sh
 ```
 
-## Tool Catalog (16 Tools + Native MCP Prompts)
+## Tool Catalog (31 Tools, 4 Resources, Native MCP Prompts)
 
 | Category | Tools / Capabilities | Purpose |
 | --- | --- | --- |
-| **Native MCP Prompts** | `prompts/list`, `prompts/get` | Cached, concurrency-bounded prompt discovery & variable compilation |
-| **Prompt Lifecycle** | `get-prompts`, `get-prompt`, `create-prompt`, `promote-prompt-label` | Filter by label/tag, inspect model `config` + lint warnings, create versions, promote/rollback labels |
-| **Observability** | `list-traces`, `get-trace`, `list-observations`, `list-sessions`, `get-session`, `get-daily-metrics` | Bounded-window trace/span/generation inspection, multi-turn sessions, daily cost & token metrics |
-| **Evaluations** | `create-score`, `list-scores`, `list-score-configs` | Attach `NUMERIC`/`CATEGORICAL`/`BOOLEAN` scores and inspect ScoreConfig schemas |
-| **Datasets** | `list-datasets`, `list-dataset-runs`, `promote-trace-to-dataset` | Turn production traces into regression test dataset items linked via `sourceTraceId` |
-| **Self-Hosted Ops** | `check-ai-gateway`, `audit-langfuse-health` | Verify self-hosted AI Gateway TLS/models and audit Langfuse config & telemetry hygiene |
+| **Native MCP Prompts** | `prompts/list`, `prompts/get` | Cached, concurrency-bounded prompt discovery and variable compilation |
+| **MCP Resources** | `langfuse://health`, `langfuse://prompts/{name}/{label}`, `langfuse://traces/{traceId}`, `langfuse://datasets/{name}` | Addressable read-only resources for clients that support them |
+| **Prompt Lifecycle** | `get-prompts`, `get-prompt`, `diff-prompt-versions`, `create-prompt`*, `promote-prompt-label`* | Filter by label/tag, inspect model `config` and lint warnings, diff versions, create versions, promote or roll back labels |
+| **Skills** | `list-skills`, `get-skill` | Progressive discovery and loading of versioned skills tagged in Langfuse |
+| **Observability** | `list-traces`, `get-trace`, `list-observations`, `list-sessions`, `get-session`, `get-daily-metrics` | Bounded-window trace, span and generation inspection, multi-turn sessions, daily cost and token metrics (v4 Metrics API with v1 fallback) |
+| **Evaluations** | `create-score`*, `list-scores`, `list-score-configs` | Attach `NUMERIC`/`CATEGORICAL`/`BOOLEAN` scores and inspect ScoreConfig schemas |
+| **Datasets & Experiments** | `list-datasets`, `list-dataset-runs`, `promote-trace-to-dataset`*, `run-dataset-experiment`* | Turn production traces into regression dataset items linked via `sourceTraceId`; run a prompt version against a dataset through the AI Gateway |
+| **Agentic Governance** | `detect-agent-anomalies`, `analyze-reasoning-efficiency`, `forecast-spend-burn-rate`, `scan-traces-for-policy-violations`, `trace-agent-handoffs`, `audit-evaluator-drift`, `request-write-approval` | Loop and cost anomaly detection, reasoning-token efficiency, burn-rate forecasts, policy scans, multi-agent handoff tracing, evaluator drift, HMAC-SHA-384 human-in-the-loop approval nonces |
+| **Self-Hosted Ops** | `list-projects`, `check-ai-gateway`, `audit-langfuse-health`, `audit-cnsa2-posture` | Multi-project profiles, AI Gateway TLS and model checks, Langfuse config and telemetry hygiene, CNSA 2.0 crypto posture |
+
+`*` write tools. All five are removed when `MCP_READ_ONLY=true`, and `MCP_ENABLED_TOOLS` can allowlist any subset. Writes to the `production` label are blocked unless `MCP_ALLOW_PRODUCTION_WRITES=true`.
+
+## Security Defaults
+
+- **Fail-closed HTTP.** Streamable HTTP refuses to start on a non-loopback host unless `MCP_AUTH_TOKEN` or `MCP_OAUTH_ISSUER` is set. `MCP_ALLOW_UNAUTHENTICATED_HTTP=true` overrides this for trusted private networks only.
+- **DNS-rebinding protection.** Host and Origin headers are checked. Loopback binds allow `127.0.0.1:<port>` and `localhost:<port>`; non-loopback binds derive the allowed Host from `MCP_PUBLIC_URL`. Set `MCP_ALLOWED_HOSTS` / `MCP_ALLOWED_ORIGINS` (comma-separated) when a reverse proxy rewrites the Host header. A mismatch returns `403`.
+- **Constant-time Bearer compare**, native JWKS JWT verification (RS256/384/512, ES256/384/512), RFC 9728 protected-resource metadata for OAuth 2.1 clients.
+- **Outbound SSRF guard** against cloud metadata and link-local addresses, **secret redaction** in tool output, **response truncation**, per-client **rate limiting** (HTTP 429) and per-project **circuit breakers**.
+- **Audit trail.** `MCP_AUDIT_LOG_PATH` writes a SHA-384 hash-chained JSONL log of every tool call; `MCP_AUDIT_WEBHOOK_URL` streams entries to a SIEM.
+
+See [`SECURITY.md`](SECURITY.md) for the reporting policy and [`.env.example`](.env.example) for every setting.
 
 ## Build & Test
 
@@ -88,4 +105,8 @@ ChatGPT web requires an HTTPS Streamable HTTP endpoint. Deploy the included `Doc
 
 ## Contributing
 
-See [`CHANGELOG.md`](CHANGELOG.md) for the full list of improvements and fixes, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for branching, Conventional Commits, testing, and PR guidelines.
+See [`CHANGELOG.md`](CHANGELOG.md) for the full list of improvements and fixes, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for branching, Conventional Commits, testing, and PR guidelines. Security issues go through [`SECURITY.md`](SECURITY.md), not public issues.
+
+## License
+
+MIT. Copyright (c) 2025 Langfuse for the original code; later changes copyright their contributors. See [`LICENSE`](LICENSE).

@@ -516,10 +516,10 @@ describe("v4 paginated readers", () => {
 
   it("fetchExperiments resolves the dataset id then lists experiments", async () => {
     const calls = stubFetch({
-      "/api/public/v2/datasets/sios%2Ftask": () => [200, { id: "ds_1", name: "sios/task" }],
+      "/api/public/v2/datasets/demo%2Ftask": () => [200, { id: "ds_1", name: "demo/task" }],
       "/api/public/experiments": () => [200, { data: [{ id: "exp_1", name: "run-a" }], meta: {} }],
     });
-    const res = await fetchExperiments(makeRegistry("auto"), makeCtx(), "sios/task", {
+    const res = await fetchExperiments(makeRegistry("auto"), makeCtx(), "demo/task", {
       fromStartTime: RANGE.fromTimestamp,
       limit: 20,
       fallback: async () => ({ legacy: true }),

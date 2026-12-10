@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import test from "node:test";
 
 test("Streamable HTTP server boots, enforces auth, and validates Zod tool schemas", async () => {
@@ -43,6 +44,31 @@ test("Streamable HTTP server boots, enforces auth, and validates Zod tool schema
       body: "{}",
     });
     assert.equal(unauth.status, 401);
+
+    // 1b. DNS-rebinding guard: a foreign Host header must be rejected even with a valid token
+    const badHostStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port,
+          path: "/mcp",
+          method: "POST",
+          headers: {
+            Host: "attacker.example",
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        }
+      );
+      req.on("error", reject);
+      req.end(JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list", params: {} }));
+    });
+    assert.equal(badHostStatus, 403, "foreign Host header should be rejected");
 
     // 2. tools/list must succeed with valid Zod schemas (catches Zod v3/v4 mismatch)
     const listRes = await fetch(`http://127.0.0.1:${port}/mcp`, {

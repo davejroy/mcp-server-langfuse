@@ -170,6 +170,10 @@ async function startHttp(
     const mcpServer = createLangfuseMcpServer(registry, config, tracer, auditLogger, approvals);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
+      allowedHosts: config.allowedHosts.length > 0 ? config.allowedHosts : undefined,
+      allowedOrigins: config.allowedOrigins.length > 0 ? config.allowedOrigins : undefined,
+      enableDnsRebindingProtection:
+        config.allowedHosts.length > 0 || config.allowedOrigins.length > 0,
     });
 
     res.on("close", () => {
@@ -205,8 +209,17 @@ async function startHttp(
     httpServer.listen(config.httpPort, config.httpHost, () => resolve());
   });
 
+  const authMode = config.authToken
+    ? "bearer"
+    : config.oauthIssuer
+      ? "oauth"
+      : "NONE (unauthenticated)";
+  const hostGuard =
+    config.allowedHosts.length > 0 || config.allowedOrigins.length > 0
+      ? `hosts=[${config.allowedHosts.join(",")}] origins=[${config.allowedOrigins.join(",")}]`
+      : "off (set MCP_ALLOWED_HOSTS)";
   console.error(
-    `[${SERVER_NAME}] v${SERVER_VERSION} listening on http://${config.httpHost}:${config.httpPort}${config.httpPath} (health: /health, rateLimit: ${config.rateLimitRpm} rpm, readOnly: ${config.readOnly})`
+    `[${SERVER_NAME}] v${SERVER_VERSION} listening on http://${config.httpHost}:${config.httpPort}${config.httpPath} (health: /health, auth: ${authMode}, dnsRebindingGuard: ${hostGuard}, rateLimit: ${config.rateLimitRpm} rpm, readOnly: ${config.readOnly})`
   );
 
   return async () => {

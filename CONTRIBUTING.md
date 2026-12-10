@@ -2,6 +2,8 @@
 
 Thanks for contributing! These guidelines keep the repository easy to review, safe to deploy on self-hosted infrastructure, and consistent across MCP clients.
 
+This project is a standalone continuation of the original `langfuse/mcp-server-langfuse`, which Langfuse archived on 2026-11-26. Pull requests go to this repository, not upstream.
+
 ## Branching & Commit Conventions
 
 1. **Always branch off `main`** using a descriptive prefix:
@@ -19,8 +21,8 @@ Thanks for contributing! These guidelines keep the repository easy to review, sa
 
 ```bash
 git clone https://github.com/<your-username>/mcp-server-langfuse.git
-git remote add upstream https://github.com/langfuse/mcp-server-langfuse.git
 cd mcp-server-langfuse
+git remote add upstream https://github.com/davejroy/mcp-server-langfuse.git
 npm install
 cp .env.example .env
 npm run typecheck
@@ -36,6 +38,7 @@ npx @modelcontextprotocol/inspector node ./build/src/index.js
 ## Code Quality & Security Checklist
 
 - **Strict TypeScript:** `npm run typecheck` and `npm test` must pass with zero warnings or errors.
+- **Clean audit:** `npm audit --omit=dev` must report zero high or critical findings. Pin exact versions for runtime dependencies.
 - **No secrets in git:** Never commit `.env`, Langfuse API keys (`pk-lf-`, `sk-lf-`), AI Gateway keys, or `MCP_AUTH_TOKEN` values.
 - **Bounded queries:** Every observability read tool must default to a bounded time window (`fromTimestamp`/`toTimestamp`) and reasonable `limit` so self-hosted Langfuse instances are never overloaded.
 - **Documentation:** Update `README.md` and `configs/` whenever you add tools, environment variables, or client transport options.

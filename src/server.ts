@@ -445,7 +445,7 @@ export function createLangfuseMcpServer(
       name: z.string().describe("Exact name of the prompt in Langfuse."),
       label: z.string().optional().describe("Prompt label (e.g. 'production', 'staging', 'latest')."),
       version: z.number().int().positive().optional().describe("Specific numeric prompt version."),
-      arguments: z.record(z.string()).optional().describe("Template variables as key-value pairs."),
+      arguments: z.record(z.string(), z.string()).optional().describe("Template variables as key-value pairs."),
     },
     async (args) => {
       try {
@@ -483,7 +483,7 @@ export function createLangfuseMcpServer(
         .describe("Ordered message array when type is 'chat'."),
       labels: z.array(z.string()).optional(),
       tags: z.array(z.string()).optional(),
-      config: z.record(z.unknown()).optional(),
+      config: z.record(z.string(), z.unknown()).optional(),
       commitMessage: z.string().optional(),
     },
     async (args) => {
@@ -1220,7 +1220,7 @@ export function createLangfuseMcpServer(
       traceId: z.string().min(1),
       datasetName: z.string().min(1),
       expectedOutput: z.unknown().optional(),
-      metadata: z.record(z.unknown()).optional(),
+      metadata: z.record(z.string(), z.unknown()).optional(),
       fromTimestamp: z
         .string()
         .optional()

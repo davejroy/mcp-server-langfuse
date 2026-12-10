@@ -1,5 +1,5 @@
 {
-  "name": "mcp-server-langfuse",
+  "name": "@davejroy/mcp-server-langfuse",
   "version": "2.2.0",
   "description": "Model Context Protocol (MCP) server for Langfuse prompt management, observability, evaluation, AI Gateway checks, and dataset automation across Claude, Claude Code, Codex, and ChatGPT.",
   "main": "build/src/index.js",
@@ -18,15 +18,18 @@
     "test": "npm run build && node --test build/test/*.test.js"
   },
   "files": [
-    "build",
+    "build/src",
     "configs",
     "README.md",
-    "CONTRIBUTING.md"
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "LICENSE"
   ],
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.11.4",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "langfuse": "3.35.2",
-    "zod": "3.24.2"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.13.4",
@@ -34,7 +37,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/langfuse/mcp-server-langfuse.git"
+    "url": "git+https://github.com/davejroy/mcp-server-langfuse.git"
   },
   "keywords": [
     "langfuse",
@@ -47,10 +50,16 @@
     "codex",
     "chatgpt"
   ],
-  "author": "marcklingen",
+  "author": "davejroy",
+  "contributors": [
+    "marcklingen (original langfuse/mcp-server-langfuse)"
+  ],
   "license": "MIT",
-  "overrides": {
-    "zod": "3.24.2",
-    "zod-to-json-schema": "3.24.5"
+  "homepage": "https://github.com/davejroy/mcp-server-langfuse#readme",
+  "bugs": {
+    "url": "https://github.com/davejroy/mcp-server-langfuse/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

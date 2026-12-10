@@ -72,6 +72,12 @@ export interface ServerConfig {
   trustProxyJwt: boolean;
   /** Optional explicit CORS origin (no wildcard '*' emitted by default). */
   corsOrigin?: string;
+  /** Allowed Host header values for DNS-rebinding protection (empty disables the check). */
+  allowedHosts: string[];
+  /** Allowed Origin header values for DNS-rebinding protection (empty disables the check). */
+  allowedOrigins: string[];
+  /** Must be true to serve Streamable HTTP on a non-loopback host with no Bearer token or OAuth issuer. */
+  allowUnauthenticatedHttp: boolean;
   /** When false (default), blocks creating/promoting prompts directly to 'production'. */
   allowProductionWrites: boolean;
   /** When true (default), redacts common secrets from tool outputs and errors. */
@@ -106,6 +112,20 @@ function parsePositiveInt(
 function parseBoolean(raw: string | undefined, fallback = false): boolean {
   if (raw === undefined || raw.trim() === "") return fallback;
   return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
+}
+
+function parseCsvList(raw: string | undefined): string[] {
+  if (!raw || raw.trim() === "") return [];
+  return raw
+    .split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
+
+/** True for 127.0.0.0/8, ::1, and "localhost" bind addresses. */
+export function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || h.startsWith("127.");
 }
 
 function validateUrl(url: string, name: string): string {
@@ -223,8 +243,28 @@ export function loadConfig(
 
   const rawPath = (env.MCP_HTTP_PATH ?? "/mcp").trim();
   const httpPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+  const httpHost = (env.MCP_HTTP_HOST ?? "127.0.0.1").trim();
+  const httpPort = parsePositiveInt(env.MCP_HTTP_PORT, 3080, "MCP_HTTP_PORT");
+  const publicUrl = env.MCP_PUBLIC_URL?.trim()
+    ? validateUrl(env.MCP_PUBLIC_URL, "MCP_PUBLIC_URL")
+    : undefined;
+  const corsOrigin = env.MCP_CORS_ORIGIN?.trim() || undefined;
 
-  return {
+  // DNS-rebinding protection: explicit allowlist wins; otherwise derive a safe default.
+  let allowedHosts = parseCsvList(env.MCP_ALLOWED_HOSTS);
+  if (allowedHosts.length === 0) {
+    if (isLoopbackHost(httpHost)) {
+      allowedHosts = [`127.0.0.1:${httpPort}`, `localhost:${httpPort}`, `[::1]:${httpPort}`];
+    } else if (publicUrl) {
+      allowedHosts = [new URL(publicUrl).host];
+    }
+  }
+  const allowedOrigins = parseCsvList(env.MCP_ALLOWED_ORIGINS);
+  if (allowedOrigins.length === 0 && corsOrigin && corsOrigin !== "*") {
+    allowedOrigins.push(corsOrigin);
+  }
+
+  const config: ServerConfig = {
     langfusePublicKey: primaryProfile.publicKey,
     langfuseSecretKey: primaryProfile.secretKey,
     langfuseBaseUrl: primaryProfile.baseUrl,
@@ -247,8 +287,8 @@ export function loadConfig(
     enabledTools,
     selfTrace: parseBoolean(env.MCP_SELF_TRACE, false),
     transport: rawTransport,
-    httpHost: (env.MCP_HTTP_HOST ?? "127.0.0.1").trim(),
-    httpPort: parsePositiveInt(env.MCP_HTTP_PORT, 3080, "MCP_HTTP_PORT"),
+    httpHost,
+    httpPort,
     httpPath,
     authToken: env.MCP_AUTH_TOKEN?.trim() || undefined,
     oauthIssuer: env.MCP_OAUTH_ISSUER?.trim()
@@ -263,11 +303,12 @@ export function loadConfig(
       ? validateUrl(env.MCP_AUDIT_WEBHOOK_URL, "MCP_AUDIT_WEBHOOK_URL")
       : undefined,
     hitlSecret: env.MCP_HITL_SECRET?.trim() || undefined,
-    publicUrl: env.MCP_PUBLIC_URL?.trim()
-      ? validateUrl(env.MCP_PUBLIC_URL, "MCP_PUBLIC_URL")
-      : undefined,
+    publicUrl,
     trustProxyJwt: parseBoolean(env.MCP_TRUST_PROXY_JWT, false),
-    corsOrigin: env.MCP_CORS_ORIGIN?.trim() || undefined,
+    corsOrigin,
+    allowedHosts,
+    allowedOrigins,
+    allowUnauthenticatedHttp: parseBoolean(env.MCP_ALLOW_UNAUTHENTICATED_HTTP, false),
     allowProductionWrites: parseBoolean(env.MCP_ALLOW_PRODUCTION_WRITES, false),
     redactSecrets: parseBoolean(env.MCP_REDACT_SECRETS, true),
     maxResponseChars: Math.max(
@@ -295,4 +336,21 @@ export function loadConfig(
       )
     ),
   };
+
+  // Fail closed: never expose an unauthenticated MCP endpoint beyond loopback by accident.
+  if (
+    config.transport === "http" &&
+    !config.authToken &&
+    !config.oauthIssuer &&
+    !isLoopbackHost(config.httpHost) &&
+    !config.allowUnauthenticatedHttp
+  ) {
+    throw new Error(
+      `Refusing to start Streamable HTTP on ${config.httpHost}:${config.httpPort} without authentication. ` +
+        "Set MCP_AUTH_TOKEN (e.g. openssl rand -hex 32) or MCP_OAUTH_ISSUER, bind to 127.0.0.1, " +
+        "or set MCP_ALLOW_UNAUTHENTICATED_HTTP=true only on a trusted private network."
+    );
+  }
+
+  return config;
 }
