@@ -118,8 +118,7 @@ export function okResult(
  * upstream error responses never leak credentials or stack dumps.
  */
 export function errorResult(context: string, error: unknown): CallToolResult {
-  const raw =
-    error instanceof Error ? error.message : String(error ?? "Unknown error");
+  const raw = describeErrorSync(error);
   const safeMessage = redactSecrets(raw).slice(0, 1000);
   return {
     content: [
@@ -130,4 +129,30 @@ export function errorResult(context: string, error: unknown): CallToolResult {
     ],
     isError: true,
   };
+}
+
+/**
+ * Synchronous best-effort error description for tool results. A raw fetch
+ * `Response` thrown by the Langfuse SDK is rendered as its HTTP status and
+ * URL path (its body cannot be read synchronously) instead of
+ * `[object Response]`.
+ */
+export function describeErrorSync(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    typeof (error as { status?: unknown }).status === "number" &&
+    "headers" in (error as object)
+  ) {
+    const res = error as { status: number; statusText?: string; url?: string };
+    const path = res.url ? res.url.split("?")[0] : "";
+    const hint =
+      res.status === 404
+        ? " (endpoint not found; on Langfuse v4 the legacy v1 read APIs are removed)"
+        : "";
+    return `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}${path ? ` from ${path}` : ""}${hint}`;
+  }
+  if (typeof error === "string") return error;
+  return String(error ?? "Unknown error");
 }

@@ -7,6 +7,64 @@ import { Langfuse } from "langfuse";
 import type { LangfuseProjectProfile, ServerConfig } from "./config.js";
 import { CircuitBreaker } from "./resilience.js";
 
+/** Which read API generation served a response. */
+export type ReadApiVersion = "v2" | "v3" | "experiments" | "v1-fallback";
+
+/** HTTP statuses that mean "this endpoint does not exist on this server". */
+const FALLBACK_STATUSES = new Set([404, 405, 501]);
+
+/** Error raised for a non-2xx Langfuse REST response, keeping status and body. */
+export class LangfuseHttpError extends Error {
+  constructor(
+    public readonly path: string,
+    public readonly status: number,
+    public readonly body: string
+  ) {
+    super(`Langfuse API ${stripQuery(path)} failed (HTTP ${status}): ${body.slice(0, 500)}`);
+    this.name = "LangfuseHttpError";
+  }
+}
+
+function stripQuery(path: string): string {
+  const idx = path.indexOf("?");
+  return idx === -1 ? path : path.slice(0, idx);
+}
+
+async function safeText(res: Response): Promise<string> {
+  try {
+    return await res.text();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Turns anything thrown by fetch or the Langfuse SDK into a readable message.
+ * The Langfuse JS SDK v3 throws the raw fetch `Response` on non-2xx replies,
+ * which stringifies to `[object Response]`; this reads its status and body.
+ */
+export async function describeError(error: unknown): Promise<string> {
+  if (isResponseLike(error)) {
+    const body = await safeText(error as Response);
+    return `HTTP ${error.status}${error.statusText ? ` ${error.statusText}` : ""}${error.url ? ` (${stripQuery(error.url)})` : ""}${body ? `: ${body.slice(0, 300)}` : ""}`;
+  }
+  if (error instanceof Error) return error.message;
+  return String(error ?? "Unknown error");
+}
+
+/** Duck-types a fetch `Response` (works across undici/global Response realms). */
+export function isResponseLike(
+  value: unknown
+): value is { status: number; statusText?: string; url?: string } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { status?: unknown }).status === "number" &&
+    typeof (value as { text?: unknown }).text === "function" &&
+    "headers" in (value as object)
+  );
+}
+
 export interface ProjectContext {
   name: string;
   profile: LangfuseProjectProfile;
@@ -73,15 +131,27 @@ export class LangfuseProjectRegistry {
   }
 
   /**
-   * Executes a Langfuse REST GET against a v4 high-performance endpoint
-   * (e.g. `/api/public/v2/observations` or `/api/public/v2/metrics`), falling
-   * back automatically to `fallbackFn` if the server returns 404/405 (Langfuse v3).
+   * Executes a Langfuse REST GET against a Langfuse v4 read endpoint
+   * (`/api/public/v2/observations`, `/api/public/v2/metrics`,
+   * `/api/public/v3/scores`, `/api/public/experiments`, ...).
+   *
+   * Version modes:
+   * - `v1`:   skip the v4 endpoint and call `fallbackFn` (legacy SDK v1 API).
+   * - `v4`:   call the v4 endpoint only; never fall back.
+   * - `auto`: call the v4 endpoint; fall back to `fallbackFn` when the server
+   *           answers 404/405/501 (endpoint unknown, i.e. Langfuse v3) or the
+   *           request fails at the network level. Other HTTP errors (400, 401,
+   *           500, ...) are surfaced as-is so they are not masked by a v1 404.
+   *
+   * When the fallback itself fails, the thrown error carries both the v4 and
+   * the v1 failure so callers never see an opaque `[object Response]`.
    */
-  async fetchV2WithFallback<T>(
+  async fetchWithFallback<T>(
     ctx: ProjectContext,
     pathWithQuery: string,
-    fallbackFn: () => Promise<T>
-  ): Promise<{ apiVersion: "v2" | "v1-fallback"; data: T }> {
+    fallbackFn: () => Promise<T>,
+    primaryLabel: Exclude<ReadApiVersion, "v1-fallback"> = "v2"
+  ): Promise<{ apiVersion: ReadApiVersion; data: T }> {
     return ctx.breaker.execute(async () => {
       if (this.config.apiVersion === "v1") {
         return { apiVersion: "v1-fallback", data: await fallbackFn() };
@@ -91,8 +161,9 @@ export class LangfuseProjectRegistry {
         `${ctx.profile.publicKey}:${ctx.profile.secretKey}`
       ).toString("base64")}`;
 
+      let res: Response;
       try {
-        const res = await fetch(
+        res = await fetch(
           `${ctx.profile.baseUrl.replace(/\/+$/, "")}${pathWithQuery}`,
           {
             headers: {
@@ -101,21 +172,51 @@ export class LangfuseProjectRegistry {
             },
           }
         );
-
-        if (res.status === 404 || res.status === 405 || res.status === 501) {
-          return { apiVersion: "v1-fallback", data: await fallbackFn() };
-        }
-        if (!res.ok) {
-          throw new Error(`Langfuse API ${pathWithQuery} failed (${res.status}): ${await res.text()}`);
-        }
-        return { apiVersion: "v2", data: (await res.json()) as T };
       } catch (err) {
         if (this.config.apiVersion === "auto") {
-          return { apiVersion: "v1-fallback", data: await fallbackFn() };
+          return this.runFallback(pathWithQuery, err, fallbackFn);
         }
         throw err;
       }
+
+      if (FALLBACK_STATUSES.has(res.status) && this.config.apiVersion === "auto") {
+        const primaryError = new LangfuseHttpError(
+          pathWithQuery,
+          res.status,
+          await safeText(res)
+        );
+        return this.runFallback(pathWithQuery, primaryError, fallbackFn);
+      }
+      if (!res.ok) {
+        throw new LangfuseHttpError(pathWithQuery, res.status, await safeText(res));
+      }
+      return { apiVersion: primaryLabel, data: (await res.json()) as T };
     });
+  }
+
+  /**
+   * Backwards-compatible alias for {@link fetchWithFallback} with the `v2` label.
+   */
+  async fetchV2WithFallback<T>(
+    ctx: ProjectContext,
+    pathWithQuery: string,
+    fallbackFn: () => Promise<T>
+  ): Promise<{ apiVersion: ReadApiVersion; data: T }> {
+    return this.fetchWithFallback(ctx, pathWithQuery, fallbackFn, "v2");
+  }
+
+  private async runFallback<T>(
+    pathWithQuery: string,
+    primaryError: unknown,
+    fallbackFn: () => Promise<T>
+  ): Promise<{ apiVersion: ReadApiVersion; data: T }> {
+    try {
+      return { apiVersion: "v1-fallback", data: await fallbackFn() };
+    } catch (fallbackError) {
+      throw new Error(
+        `Langfuse read failed on both API generations. v4 ${stripQuery(pathWithQuery)}: ${await describeError(primaryError)} | v1 fallback: ${await describeError(fallbackError)}`
+      );
+    }
   }
 
   /**
