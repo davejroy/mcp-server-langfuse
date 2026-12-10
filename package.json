@@ -25,8 +25,8 @@
   ],
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.11.4",
-    "langfuse": "^3.35.2",
-    "zod": "^3.24.2"
+    "langfuse": "3.35.2",
+    "zod": "3.24.2"
   },
   "devDependencies": {
     "@types/node": "^22.13.4",
@@ -48,5 +48,9 @@
     "chatgpt"
   ],
   "author": "marcklingen",
-  "license": "MIT"
+  "license": "MIT",
+  "overrides": {
+    "zod": "3.24.2",
+    "zod-to-json-schema": "3.24.5"
+  }
 }

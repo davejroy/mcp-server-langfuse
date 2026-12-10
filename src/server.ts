@@ -85,7 +85,7 @@ export function createLangfuseMcpServer(
     if (config.enabledTools && !config.enabledTools.has(name)) {
       return;
     }
-    server.tool(name, description, schema, async (args) => {
+    server.tool(name, description, schema, (async (args: z.infer<z.ZodObject<T>>) => {
       const projectName =
         typeof (args as Record<string, unknown>).project === "string"
           ? ((args as Record<string, unknown>).project as string)
@@ -103,7 +103,7 @@ export function createLangfuseMcpServer(
         });
         return result;
       });
-    });
+    }) as never);
   }
 
   // ---------------------------------------------------------------------------
