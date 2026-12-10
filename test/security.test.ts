@@ -22,7 +22,7 @@ describe("OWASP LLM & API security controls", () => {
     assert.equal(timingSafeTokenEqual("short", "much-longer-secret"), false);
   });
 
-  it("fails closed on unverified OAuth JWTs when trustProxyJwt is false", () => {
+  it("fails closed on unverified OAuth JWTs when trustProxyJwt is false", async () => {
     const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
     const payload = Buffer.from(
       JSON.stringify({
@@ -33,7 +33,7 @@ describe("OWASP LLM & API security controls", () => {
     ).toString("base64url");
     const forgedJwt = `${header}.${payload}.`;
 
-    const res = verifyHttpAuth(mockReq(`Bearer ${forgedJwt}`), {
+    const res = await verifyHttpAuth(mockReq(`Bearer ${forgedJwt}`), {
       oauthIssuer: "https://auth.example.com/issuer",
       httpPath: "/mcp",
       trustProxyJwt: false,

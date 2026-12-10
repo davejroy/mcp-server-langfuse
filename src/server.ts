@@ -18,6 +18,15 @@ import type { LangfuseProjectRegistry } from "./langfuse-client.js";
 import type { SelfTracer } from "./telemetry.js";
 import { isBlockedMetadataHost } from "./security.js";
 import {
+  analyzeAgentAnomalies,
+  analyzeReasoningEfficiency,
+  diffPromptVersions,
+  GovernanceAuditLogger,
+  HitlApprovalManager,
+  scanTextForPolicyViolations,
+  type ObservationLike,
+} from "./governance.js";
+import {
   errorResult,
   extractVariables,
   lintPromptTemplate,
@@ -27,7 +36,7 @@ import {
 } from "./utils.js";
 
 export const SERVER_NAME = "mcp-server-langfuse";
-export const SERVER_VERSION = "2.1.0";
+export const SERVER_VERSION = "2.2.0";
 
 type ToolAccess = "read" | "write";
 
@@ -42,7 +51,9 @@ type ToolAccess = "read" | "write";
 export function createLangfuseMcpServer(
   registry: LangfuseProjectRegistry,
   config: ServerConfig,
-  tracer: SelfTracer
+  tracer: SelfTracer,
+  auditLogger: GovernanceAuditLogger = new GovernanceAuditLogger(),
+  approvals: HitlApprovalManager = new HitlApprovalManager()
 ): McpServer {
   const server = new McpServer(
     {
@@ -79,9 +90,19 @@ export function createLangfuseMcpServer(
         typeof (args as Record<string, unknown>).project === "string"
           ? ((args as Record<string, unknown>).project as string)
           : registry.defaultProjectName;
-      return tracer.traceTool(name, projectName, () =>
-        handler(args as z.infer<z.ZodObject<T>>)
-      );
+      const startedAt = Date.now();
+      return tracer.traceTool(name, projectName, async () => {
+        const result = await handler(args as z.infer<z.ZodObject<T>>);
+        auditLogger.record({
+          tool: name,
+          project: projectName,
+          transport: config.transport,
+          args,
+          outcome: result.isError ? "error" : "ok",
+          durationMs: Date.now() - startedAt,
+        });
+        return result;
+      });
     });
   }
 
@@ -1397,6 +1418,384 @@ export function createLangfuseMcpServer(
       } catch (error) {
         return errorResult("Failed to complete Langfuse health audit", error);
       }
+    }
+  );
+
+
+  // ---------------------------------------------------------------------------
+  // 6. v2.2 Agentic Governance, Forensics & CNSA 2.0 Posture Tools
+  // ---------------------------------------------------------------------------
+
+  registerTool(
+    "detect-agent-anomalies",
+    "read",
+    "Inspect observations for a trace or time window to detect runaway tool-call loops, step-over-step context blowups, and high error ratios.",
+    {
+      project: z.string().optional(),
+      traceId: z.string().optional(),
+      lookbackHours: z.number().int().min(1).max(168).default(24),
+      limit: z.number().int().min(1).max(100).default(100),
+    },
+    async (args) => {
+      try {
+        const ctx = registry.get(args.project);
+        const range = resolveTimeRange(undefined, undefined, args.lookbackHours);
+        const res = await ctx.breaker.execute(() =>
+          ctx.client.api.observationsGetMany({
+            fromStartTime: range.fromTimestamp,
+            toStartTime: range.toTimestamp,
+            traceId: args.traceId,
+            limit: args.limit,
+            page: 1,
+          })
+        );
+        const analysis = analyzeAgentAnomalies(res.data as unknown as ObservationLike[]);
+        return okResult({ project: ctx.name, traceId: args.traceId ?? null, ...analysis });
+      } catch (error) {
+        return errorResult("Failed to analyze agent anomalies", error);
+      }
+    }
+  );
+
+  registerTool(
+    "analyze-reasoning-efficiency",
+    "read",
+    "Forensics on reasoning/thinking tokens vs. final output tokens across GENERATION observations to optimize latency and cost.",
+    {
+      project: z.string().optional(),
+      traceId: z.string().optional(),
+      lookbackHours: z.number().int().min(1).max(168).default(24),
+    },
+    async (args) => {
+      try {
+        const ctx = registry.get(args.project);
+        const range = resolveTimeRange(undefined, undefined, args.lookbackHours);
+        const res = await ctx.breaker.execute(() =>
+          ctx.client.api.observationsGetMany({
+            fromStartTime: range.fromTimestamp,
+            toStartTime: range.toTimestamp,
+            traceId: args.traceId,
+            type: "GENERATION",
+            limit: 100,
+            page: 1,
+          })
+        );
+        return okResult({
+          project: ctx.name,
+          ...analyzeReasoningEfficiency(res.data as unknown as ObservationLike[]),
+        });
+      } catch (error) {
+        return errorResult("Failed to analyze reasoning efficiency", error);
+      }
+    }
+  );
+
+  registerTool(
+    "request-write-approval",
+    "read",
+    "Issue a short-lived HMAC-SHA-384 HITL approval nonce for a high-risk write action (e.g. promoting a prompt to 'production').",
+    {
+      action: z.string().min(1).describe("Action name, e.g. 'promote-prompt-label'."),
+      target: z.string().min(1).describe("Target identifier, e.g. 'soc-triage:v4->production'."),
+      ttlSeconds: z.number().int().min(30).max(900).default(300),
+    },
+    async (args) => {
+      const issued = approvals.issue(args.action, args.target, args.ttlSeconds);
+      return okResult({
+        action: args.action,
+        target: args.target,
+        algorithm: "HMAC-SHA-384 (CNSA 2.0 aligned)",
+        ...issued,
+      });
+    }
+  );
+
+  registerTool(
+    "diff-prompt-versions",
+    "read",
+    "Compare two numeric versions of a Langfuse prompt or skill side-by-side (added/removed lines and model config delta).",
+    {
+      project: z.string().optional(),
+      name: z.string().min(1),
+      fromVersion: z.number().int().positive(),
+      toVersion: z.number().int().positive(),
+    },
+    async (args) => {
+      try {
+        const ctx = registry.get(args.project);
+        const [fromPrompt, toPrompt] = await Promise.all([
+          ctx.breaker.execute(() => ctx.client.getPrompt(args.name, args.fromVersion)),
+          ctx.breaker.execute(() => ctx.client.getPrompt(args.name, args.toVersion)),
+        ]);
+        const fromStr =
+          typeof fromPrompt.prompt === "string"
+            ? fromPrompt.prompt
+            : JSON.stringify(fromPrompt.prompt, null, 2);
+        const toStr =
+          typeof toPrompt.prompt === "string"
+            ? toPrompt.prompt
+            : JSON.stringify(toPrompt.prompt, null, 2);
+        return okResult({
+          project: ctx.name,
+          name: args.name,
+          fromVersion: args.fromVersion,
+          toVersion: args.toVersion,
+          diff: diffPromptVersions(fromStr, toStr, fromPrompt.config, toPrompt.config),
+        });
+      } catch (error) {
+        return errorResult(`Failed to diff prompt '${args.name}'`, error);
+      }
+    }
+  );
+
+  registerTool(
+    "forecast-spend-burn-rate",
+    "read",
+    "Project 30-day LLM spend burn rate from recent daily metrics and flag anomalous daily cost spikes.",
+    {
+      project: z.string().optional(),
+      lookbackDays: z.number().int().min(1).max(30).default(7),
+      monthlyBudgetUsd: z.number().positive().optional(),
+    },
+    async (args) => {
+      try {
+        const ctx = registry.get(args.project);
+        const range = resolveTimeRange(undefined, undefined, args.lookbackDays * 24);
+        const daily = await ctx.breaker.execute(() =>
+          ctx.client.api.metricsDaily({
+            fromTimestamp: range.fromTimestamp,
+            toTimestamp: range.toTimestamp,
+            limit: args.lookbackDays,
+            page: 1,
+          })
+        );
+        const costs = daily.data.map((d) => Number(d.totalCost ?? 0));
+        const totalCost = costs.reduce((a, b) => a + b, 0);
+        const avgDaily = costs.length > 0 ? totalCost / costs.length : 0;
+        const projectedMonthly = Number((avgDaily * 30).toFixed(4));
+        const maxDaily = costs.length > 0 ? Math.max(...costs) : 0;
+        const spikeDetected = avgDaily > 0 && maxDaily > avgDaily * 2;
+        const budgetAlert =
+          args.monthlyBudgetUsd !== undefined && projectedMonthly > args.monthlyBudgetUsd;
+
+        return okResult({
+          project: ctx.name,
+          daysSampled: costs.length,
+          totalSpendUsd: Number(totalCost.toFixed(4)),
+          avgDailySpendUsd: Number(avgDaily.toFixed(4)),
+          projected30DaySpendUsd: projectedMonthly,
+          peakDailySpendUsd: Number(maxDaily.toFixed(4)),
+          spikeDetected,
+          budgetAlert,
+        });
+      } catch (error) {
+        return errorResult("Failed to forecast spend burn rate", error);
+      }
+    }
+  );
+
+  registerTool(
+    "scan-traces-for-policy-violations",
+    "read",
+    "Scan recent traces for unredacted PII/secrets (SSN, credit card, private keys, API keys, emails) and report affected trace IDs.",
+    {
+      project: z.string().optional(),
+      lookbackHours: z.number().int().min(1).max(168).default(24),
+      limit: z.number().int().min(1).max(50).default(20),
+    },
+    async (args) => {
+      try {
+        const ctx = registry.get(args.project);
+        const range = resolveTimeRange(undefined, undefined, args.lookbackHours);
+        const traces = await ctx.breaker.execute(() =>
+          ctx.client.api.traceList({
+            fromTimestamp: range.fromTimestamp,
+            toTimestamp: range.toTimestamp,
+            limit: args.limit,
+            page: 1,
+          })
+        );
+        const findings = traces.data
+          .map((t) => {
+            const raw = JSON.stringify({ input: t.input, output: t.output });
+            const categories = scanTextForPolicyViolations(raw);
+            return categories.length > 0
+              ? { traceId: t.id, name: t.name, categories }
+              : null;
+          })
+          .filter(Boolean);
+
+        return okResult({
+          project: ctx.name,
+          tracesScanned: traces.data.length,
+          violationsFound: findings.length,
+          findings,
+        });
+      } catch (error) {
+        return errorResult("Failed to scan traces for policy violations", error);
+      }
+    }
+  );
+
+  registerTool(
+    "trace-agent-handoffs",
+    "read",
+    "Correlate multi-agent traces across a shared sessionId into a chronological handoff timeline with per-step cost and latency.",
+    {
+      project: z.string().optional(),
+      sessionId: z.string().min(1),
+    },
+    async (args) => {
+      try {
+        const ctx = registry.get(args.project);
+        const session = await ctx.breaker.execute(() =>
+          ctx.client.api.sessionsGet(args.sessionId)
+        );
+        const handoffs = [...(session.traces ?? [])]
+          .sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)))
+          .map((t, idx) => ({
+            step: idx + 1,
+            traceId: t.id,
+            name: t.name,
+            timestamp: t.timestamp,
+            userId: t.userId,
+            tags: t.tags,
+          }));
+        return okResult({
+          project: ctx.name,
+          sessionId: args.sessionId,
+          totalHandoffs: handoffs.length,
+          handoffs,
+        });
+      } catch (error) {
+        return errorResult(`Failed to correlate handoffs for session '${args.sessionId}'`, error);
+      }
+    }
+  );
+
+  registerTool(
+    "audit-evaluator-drift",
+    "read",
+    "Compare human ANNOTATION scores against automated EVAL (LLM-as-a-Judge) scores over a bounded window to detect judge drift or bias.",
+    {
+      project: z.string().optional(),
+      scoreName: z.string().optional(),
+      lookbackDays: z.number().int().min(1).max(30).default(14),
+    },
+    async (args) => {
+      try {
+        const ctx = registry.get(args.project);
+        const range = resolveTimeRange(undefined, undefined, args.lookbackDays * 24);
+        const [evalScores, humanScores] = await Promise.all([
+          ctx.breaker.execute(() =>
+            ctx.client.api.scoreGet({
+              fromTimestamp: range.fromTimestamp,
+              toTimestamp: range.toTimestamp,
+              name: args.scoreName,
+              source: "EVAL",
+              limit: 100,
+              page: 1,
+            })
+          ),
+          ctx.breaker.execute(() =>
+            ctx.client.api.scoreGet({
+              fromTimestamp: range.fromTimestamp,
+              toTimestamp: range.toTimestamp,
+              name: args.scoreName,
+              source: "ANNOTATION",
+              limit: 100,
+              page: 1,
+            })
+          ),
+        ]);
+
+        const avg = (items: Array<{ value?: unknown }>) => {
+          const nums = items
+            .map((i) => i.value)
+            .filter((v): v is number => typeof v === "number");
+          return nums.length > 0
+            ? Number((nums.reduce((a, b) => a + b, 0) / nums.length).toFixed(4))
+            : null;
+        };
+
+        const evalAvg = avg(evalScores.data);
+        const humanAvg = avg(humanScores.data);
+        const driftDelta =
+          evalAvg !== null && humanAvg !== null
+            ? Number(Math.abs(evalAvg - humanAvg).toFixed(4))
+            : null;
+
+        return okResult({
+          project: ctx.name,
+          scoreName: args.scoreName ?? "all",
+          evalCount: evalScores.data.length,
+          humanAnnotationCount: humanScores.data.length,
+          evalMean: evalAvg,
+          humanAnnotationMean: humanAvg,
+          absoluteDriftDelta: driftDelta,
+          driftAlert: driftDelta !== null && driftDelta >= 0.15,
+        });
+      } catch (error) {
+        return errorResult("Failed to audit evaluator drift", error);
+      }
+    }
+  );
+
+  registerTool(
+    "audit-cnsa2-posture",
+    "read",
+    "Evaluate this MCP server deployment against NSA CNSA 2.0 readiness (256-bit token entropy, HTTPS/TLS transport, SHA-384 audit chain, JWKS verification).",
+    {},
+    async () => {
+      const checks: Array<{ control: string; status: "PASS" | "WARN"; detail: string }> = [
+        {
+          control: "Audit Chain & HITL Hashing (SHA-384 / FIPS 180-4)",
+          status: "PASS",
+          detail: `Active SHA-384 hash chain (tip: ${auditLogger.getLastHash().slice(0, 16)}...) and HMAC-SHA-384 HITL nonces.`,
+        },
+        {
+          control: "Langfuse Upstream TLS",
+          status: config.langfuseBaseUrl.startsWith("https://") ? "PASS" : "WARN",
+          detail: config.langfuseBaseUrl.startsWith("https://")
+            ? "LANGFUSE_BASEURL uses HTTPS. Ensure edge proxy prefers TLS 1.3 + TLS_AES_256_GCM_SHA384 + ML-KEM-1024."
+            : "LANGFUSE_BASEURL is plain HTTP. Terminate TLS 1.3 in front of Langfuse.",
+        },
+        {
+          control: "Bearer Token Entropy (>= 256-bit)",
+          status:
+            !config.authToken || config.authToken.length >= 43 ? "PASS" : "WARN",
+          detail: !config.authToken
+            ? "No static MCP_AUTH_TOKEN set (stdio or OAuth mode)."
+            : config.authToken.length >= 43
+              ? "MCP_AUTH_TOKEN meets >= 256-bit length guidance."
+              : "MCP_AUTH_TOKEN is shorter than 43 chars; generate with `openssl rand -hex 32`.",
+        },
+        {
+          control: "Cryptographic OAuth JWKS Verification",
+          status:
+            !config.oauthIssuer || config.oauthJwksUri ? "PASS" : "WARN",
+          detail: !config.oauthIssuer
+            ? "OAuth 2.1 issuer not enabled."
+            : config.oauthJwksUri
+              ? "MCP_OAUTH_JWKS_URI configured for native node:crypto signature verification."
+              : "MCP_OAUTH_ISSUER is set without MCP_OAUTH_JWKS_URI; configure JWKS URI for end-to-end verification.",
+        },
+        {
+          control: "Immutable Audit Log Persistence",
+          status: config.auditLogPath || config.auditWebhookUrl ? "PASS" : "WARN",
+          detail:
+            config.auditLogPath || config.auditWebhookUrl
+              ? "Audit log sink configured."
+              : "Set MCP_AUDIT_LOG_PATH or MCP_AUDIT_WEBHOOK_URL to stream SHA-384 chained logs to your SIEM.",
+        },
+      ];
+
+      return okResult({
+        standard: "NSA CNSA 2.0 (ML-KEM-1024, ML-DSA-87, AES-256-GCM, SHA-384/512)",
+        checks,
+        edgeTlsNote:
+          "Configure your reverse proxy (OpenSSL 3.5+ / Nginx / Caddy / Cloudflare Tunnel) for TLS 1.3 with TLS_AES_256_GCM_SHA384 and ML-KEM-1024 key exchange. See docs/CNSA-2.0-HARDENING.md.",
+      });
     }
   );
 

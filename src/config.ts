@@ -56,8 +56,16 @@ export interface ServerConfig {
   authToken?: string;
   /** Optional OAuth 2.1 Authorization Server issuer URL (enables RFC 9728 metadata). */
   oauthIssuer?: string;
+  /** Optional OAuth 2.1 JWKS URI for native cryptographic JWT signature verification. */
+  oauthJwksUri?: string;
   /** Optional OAuth 2.1 expected audience. */
   oauthAudience?: string;
+  /** Optional JSONL file path for SHA-384 hash-chained governance audit logs. */
+  auditLogPath?: string;
+  /** Optional webhook URL (e.g. SIEM/Wazuh) for streaming governance audit entries. */
+  auditWebhookUrl?: string;
+  /** Optional seed for HMAC-SHA-384 HITL approval tokens. */
+  hitlSecret?: string;
   /** Optional public HTTPS origin for RFC 9728 protected resource metadata. */
   publicUrl?: string;
   /** Must be true ONLY when an upstream reverse proxy verifies JWT signatures. */
@@ -246,7 +254,15 @@ export function loadConfig(
     oauthIssuer: env.MCP_OAUTH_ISSUER?.trim()
       ? validateUrl(env.MCP_OAUTH_ISSUER, "MCP_OAUTH_ISSUER")
       : undefined,
+    oauthJwksUri: env.MCP_OAUTH_JWKS_URI?.trim()
+      ? validateUrl(env.MCP_OAUTH_JWKS_URI, "MCP_OAUTH_JWKS_URI")
+      : undefined,
     oauthAudience: env.MCP_OAUTH_AUDIENCE?.trim() || undefined,
+    auditLogPath: env.MCP_AUDIT_LOG_PATH?.trim() || undefined,
+    auditWebhookUrl: env.MCP_AUDIT_WEBHOOK_URL?.trim()
+      ? validateUrl(env.MCP_AUDIT_WEBHOOK_URL, "MCP_AUDIT_WEBHOOK_URL")
+      : undefined,
+    hitlSecret: env.MCP_HITL_SECRET?.trim() || undefined,
     publicUrl: env.MCP_PUBLIC_URL?.trim()
       ? validateUrl(env.MCP_PUBLIC_URL, "MCP_PUBLIC_URL")
       : undefined,

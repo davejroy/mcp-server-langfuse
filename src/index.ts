@@ -19,6 +19,7 @@ import {
   verifyHttpAuth,
 } from "./auth.js";
 import { loadConfig, type ServerConfig } from "./config.js";
+import { GovernanceAuditLogger, HitlApprovalManager } from "./governance.js";
 import { LangfuseProjectRegistry } from "./langfuse-client.js";
 import { TokenBucketRateLimiter } from "./resilience.js";
 import {
@@ -49,9 +50,11 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
 async function startStdio(
   registry: LangfuseProjectRegistry,
   config: ServerConfig,
-  tracer: SelfTracer
+  tracer: SelfTracer,
+  auditLogger: GovernanceAuditLogger,
+  approvals: HitlApprovalManager
 ): Promise<() => Promise<void>> {
-  const server = createLangfuseMcpServer(registry, config, tracer);
+  const server = createLangfuseMcpServer(registry, config, tracer, auditLogger, approvals);
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error(
@@ -65,12 +68,15 @@ async function startStdio(
 async function startHttp(
   registry: LangfuseProjectRegistry,
   config: ServerConfig,
-  tracer: SelfTracer
+  tracer: SelfTracer,
+  auditLogger: GovernanceAuditLogger,
+  approvals: HitlApprovalManager
 ): Promise<() => Promise<void>> {
   const rateLimiter = new TokenBucketRateLimiter(config.rateLimitRpm);
   const authConfig = {
     authToken: config.authToken,
     oauthIssuer: config.oauthIssuer,
+    oauthJwksUri: config.oauthJwksUri,
     oauthAudience: config.oauthAudience,
     publicUrl: config.publicUrl,
     httpPath: config.httpPath,
@@ -135,7 +141,7 @@ async function startHttp(
       return;
     }
 
-    const auth = verifyHttpAuth(req, authConfig);
+    const auth = await verifyHttpAuth(req, authConfig);
     if (!auth.authorized) {
       res.writeHead(401, {
         "Content-Type": "application/json",
@@ -161,7 +167,7 @@ async function startHttp(
       return;
     }
 
-    const mcpServer = createLangfuseMcpServer(registry, config, tracer);
+    const mcpServer = createLangfuseMcpServer(registry, config, tracer, auditLogger, approvals);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
@@ -223,10 +229,16 @@ async function main(): Promise<void> {
     transport: config.transport,
   });
 
+  const auditLogger = new GovernanceAuditLogger(
+    config.auditLogPath,
+    config.auditWebhookUrl
+  );
+  const approvals = new HitlApprovalManager(config.hitlSecret ?? config.authToken);
+
   const stopTransport =
     config.transport === "http"
-      ? await startHttp(registry, config, tracer)
-      : await startStdio(registry, config, tracer);
+      ? await startHttp(registry, config, tracer, auditLogger, approvals)
+      : await startStdio(registry, config, tracer, auditLogger, approvals);
 
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
