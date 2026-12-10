@@ -1,30 +1,49 @@
 /**
  * Runtime configuration loader and validator for the Langfuse MCP server.
  *
- * Centralizes all environment variable parsing so both stdio and Streamable HTTP
- * transports fail fast with actionable diagnostics when required credentials
- * are missing or malformed.
+ * Centralizes environment variable parsing for single- or multi-project
+ * Langfuse deployments, read-only/allowlist safety controls, OAuth 2.1 / Bearer
+ * auth, rate limiting, circuit breaking, and OpenTelemetry self-tracing.
  */
 
 export type McpTransportMode = "stdio" | "http";
+export type LangfuseApiVersionMode = "auto" | "v4" | "v1";
+
+export interface LangfuseProjectProfile {
+  publicKey: string;
+  secretKey: string;
+  baseUrl: string;
+}
 
 export interface ServerConfig {
-  /** Langfuse public API key (pk-lf-...). */
+  /** Primary Langfuse public API key (pk-lf-...). */
   langfusePublicKey: string;
-  /** Langfuse secret API key (sk-lf-...). */
+  /** Primary Langfuse secret API key (sk-lf-...). */
   langfuseSecretKey: string;
-  /** Base URL of the Langfuse Cloud or self-hosted deployment. */
+  /** Primary base URL of the Langfuse Cloud or self-hosted deployment. */
   langfuseBaseUrl: string;
-  /** Optional public URL of the self-hosted Langfuse AI Gateway (e.g. https://gateway.example.com). */
+  /** Named Langfuse project profiles (always includes defaultProject). */
+  projects: Record<string, LangfuseProjectProfile>;
+  /** Name of the default Langfuse project profile. */
+  defaultProject: string;
+  /** API read version preference: auto (v2/v3 with v1 fallback), v4, or v1. */
+  apiVersion: LangfuseApiVersionMode;
+  /** Optional public URL of the self-hosted Langfuse AI Gateway. */
   aiGatewayPublicUrl?: string;
-  /** Optional Langfuse AI Gateway API key for model discovery & health checks. */
+  /** Optional Langfuse AI Gateway API key for model discovery & experiments. */
   aiGatewayKey?: string;
   /** Default prompt label used when none is specified by the caller. */
   defaultPromptLabel: string;
   /** Client-side prompt cache TTL in seconds (Langfuse recommends > 0). */
   promptCacheTtlSeconds: number;
-  /** Maximum concurrent Langfuse API calls during prompt listing. */
+  /** Maximum concurrent Langfuse API calls during prompt listing/experiments. */
   maxConcurrency: number;
+  /** When true, hides all write/mutation tools from MCP clients. */
+  readOnly: boolean;
+  /** Optional allowlist of tool names to expose (comma-separated env var). */
+  enabledTools?: Set<string>;
+  /** When true, exports MCP tool spans via OTLP with x-langfuse-ingestion-version: 4. */
+  selfTrace: boolean;
   /** Transport mode: "stdio" for local clients or "http" for Streamable HTTP. */
   transport: McpTransportMode;
   /** Bind host when running in Streamable HTTP mode. */
@@ -35,11 +54,20 @@ export interface ServerConfig {
   httpPath: string;
   /** Optional static Bearer token required on HTTP requests. */
   authToken?: string;
+  /** Optional OAuth 2.1 Authorization Server issuer URL (enables RFC 9728 metadata). */
+  oauthIssuer?: string;
+  /** Optional OAuth 2.1 expected audience. */
+  oauthAudience?: string;
+  /** Optional public HTTPS origin for RFC 9728 protected resource metadata. */
+  publicUrl?: string;
+  /** Per-client HTTP rate limit in requests per minute. */
+  rateLimitRpm: number;
+  /** Consecutive Langfuse API failures before opening the circuit breaker. */
+  circuitBreakerThreshold: number;
+  /** Cooldown window in milliseconds before half-opening the circuit breaker. */
+  circuitBreakerCooldownMs: number;
 }
 
-/**
- * Parses a positive integer environment variable with a safe fallback.
- */
 function parsePositiveInt(
   raw: string | undefined,
   fallback: number,
@@ -57,57 +85,105 @@ function parsePositiveInt(
   return parsed;
 }
 
+function parseBoolean(raw: string | undefined, fallback = false): boolean {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
+}
+
+function validateUrl(url: string, name: string): string {
+  const cleaned = url.trim().replace(/\/+$/, "");
+  try {
+    new URL(cleaned);
+  } catch {
+    throw new Error(`Invalid ${name} "${cleaned}": must be a valid http(s) URL.`);
+  }
+  return cleaned;
+}
+
 /**
  * Loads and validates server configuration from process.env (or a custom env map).
- *
- * @throws Error if required Langfuse credentials or transport settings are invalid.
  */
 export function loadConfig(
   env: Record<string, string | undefined> = process.env
 ): ServerConfig {
   const langfusePublicKey = env.LANGFUSE_PUBLIC_KEY?.trim();
   const langfuseSecretKey = env.LANGFUSE_SECRET_KEY?.trim();
-  const langfuseBaseUrl = (
-    env.LANGFUSE_BASEURL ??
-    env.LANGFUSE_HOST ??
-    "https://cloud.langfuse.com"
-  )
-    .trim()
-    .replace(/\/+$/, "");
+  const langfuseBaseUrl = validateUrl(
+    env.LANGFUSE_BASEURL ?? env.LANGFUSE_HOST ?? "https://cloud.langfuse.com",
+    "LANGFUSE_BASEURL"
+  );
 
-  const missing: string[] = [];
-  if (!langfusePublicKey) missing.push("LANGFUSE_PUBLIC_KEY");
-  if (!langfuseSecretKey) missing.push("LANGFUSE_SECRET_KEY");
+  const projects: Record<string, LangfuseProjectProfile> = {};
+  if (env.LANGFUSE_PROJECTS_JSON?.trim()) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(env.LANGFUSE_PROJECTS_JSON);
+    } catch {
+      throw new Error("Invalid LANGFUSE_PROJECTS_JSON: must be valid JSON.");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(
+        "Invalid LANGFUSE_PROJECTS_JSON: expected an object mapping profile names to {publicKey, secretKey, baseUrl}."
+      );
+    }
+    for (const [name, rawProfile] of Object.entries(
+      parsed as Record<string, Record<string, unknown>>
+    )) {
+      const pk = typeof rawProfile?.publicKey === "string" ? rawProfile.publicKey.trim() : "";
+      const sk = typeof rawProfile?.secretKey === "string" ? rawProfile.secretKey.trim() : "";
+      const bu = typeof rawProfile?.baseUrl === "string" ? rawProfile.baseUrl.trim() : langfuseBaseUrl;
+      if (!pk || !sk) {
+        throw new Error(
+          `Invalid LANGFUSE_PROJECTS_JSON profile "${name}": publicKey and secretKey are required.`
+        );
+      }
+      projects[name] = {
+        publicKey: pk,
+        secretKey: sk,
+        baseUrl: validateUrl(bu, `LANGFUSE_PROJECTS_JSON.${name}.baseUrl`),
+      };
+    }
+  }
 
-  if (missing.length > 0) {
+  const defaultProject = (env.LANGFUSE_DEFAULT_PROJECT ?? "default").trim();
+  if (langfusePublicKey && langfuseSecretKey) {
+    projects[defaultProject] = projects[defaultProject] ?? {
+      publicKey: langfusePublicKey,
+      secretKey: langfuseSecretKey,
+      baseUrl: langfuseBaseUrl,
+    };
+  }
+
+  if (Object.keys(projects).length === 0) {
+    const missing: string[] = [];
+    if (!langfusePublicKey) missing.push("LANGFUSE_PUBLIC_KEY");
+    if (!langfuseSecretKey) missing.push("LANGFUSE_SECRET_KEY");
     throw new Error(
       `Missing required Langfuse environment variable(s): ${missing.join(", ")}. ` +
         `Set them in your MCP client config or .env file.`
     );
   }
 
-  try {
-    new URL(langfuseBaseUrl);
-  } catch {
-    throw new Error(
-      `Invalid LANGFUSE_BASEURL "${langfuseBaseUrl}": must be a valid http(s) URL.`
-    );
-  }
+  const primaryProfile =
+    projects[defaultProject] ?? Object.values(projects)[0];
+  const resolvedDefaultProject = projects[defaultProject]
+    ? defaultProject
+    : Object.keys(projects)[0];
 
   const rawGatewayUrl = (
     env.LANGFUSE_AI_GATEWAY_PUBLIC_URL ?? env.LANGFUSE_GATEWAY_HOST
-  )
-    ?.trim()
-    .replace(/\/+$/, "");
+  )?.trim();
+  const aiGatewayPublicUrl = rawGatewayUrl
+    ? validateUrl(rawGatewayUrl, "LANGFUSE_AI_GATEWAY_PUBLIC_URL")
+    : undefined;
 
-  if (rawGatewayUrl) {
-    try {
-      new URL(rawGatewayUrl);
-    } catch {
-      throw new Error(
-        `Invalid LANGFUSE_AI_GATEWAY_PUBLIC_URL "${rawGatewayUrl}": must be a valid http(s) URL.`
-      );
-    }
+  const rawApiVersion = (env.LANGFUSE_API_VERSION ?? "auto")
+    .trim()
+    .toLowerCase();
+  if (rawApiVersion !== "auto" && rawApiVersion !== "v4" && rawApiVersion !== "v1") {
+    throw new Error(
+      `Invalid LANGFUSE_API_VERSION "${rawApiVersion}": must be "auto", "v4", or "v1".`
+    );
   }
 
   const rawTransport = (env.MCP_TRANSPORT ?? "stdio").trim().toLowerCase();
@@ -117,15 +193,27 @@ export function loadConfig(
     );
   }
 
-  const httpPort = parsePositiveInt(env.MCP_HTTP_PORT, 3080, "MCP_HTTP_PORT");
+  const enabledToolsRaw = env.MCP_ENABLED_TOOLS?.trim();
+  const enabledTools = enabledToolsRaw
+    ? new Set(
+        enabledToolsRaw
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean)
+      )
+    : undefined;
+
   const rawPath = (env.MCP_HTTP_PATH ?? "/mcp").trim();
   const httpPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
 
   return {
-    langfusePublicKey: langfusePublicKey!,
-    langfuseSecretKey: langfuseSecretKey!,
-    langfuseBaseUrl,
-    aiGatewayPublicUrl: rawGatewayUrl || undefined,
+    langfusePublicKey: primaryProfile.publicKey,
+    langfuseSecretKey: primaryProfile.secretKey,
+    langfuseBaseUrl: primaryProfile.baseUrl,
+    projects,
+    defaultProject: resolvedDefaultProject,
+    apiVersion: rawApiVersion,
+    aiGatewayPublicUrl,
     aiGatewayKey: env.LANGFUSE_GATEWAY_KEY?.trim() || undefined,
     defaultPromptLabel: (env.LANGFUSE_DEFAULT_LABEL ?? "production").trim(),
     promptCacheTtlSeconds: parsePositiveInt(
@@ -137,10 +225,40 @@ export function loadConfig(
       1,
       parsePositiveInt(env.LANGFUSE_MAX_CONCURRENCY, 5, "LANGFUSE_MAX_CONCURRENCY")
     ),
+    readOnly: parseBoolean(env.MCP_READ_ONLY, false),
+    enabledTools,
+    selfTrace: parseBoolean(env.MCP_SELF_TRACE, false),
     transport: rawTransport,
     httpHost: (env.MCP_HTTP_HOST ?? "127.0.0.1").trim(),
-    httpPort,
+    httpPort: parsePositiveInt(env.MCP_HTTP_PORT, 3080, "MCP_HTTP_PORT"),
     httpPath,
     authToken: env.MCP_AUTH_TOKEN?.trim() || undefined,
+    oauthIssuer: env.MCP_OAUTH_ISSUER?.trim()
+      ? validateUrl(env.MCP_OAUTH_ISSUER, "MCP_OAUTH_ISSUER")
+      : undefined,
+    oauthAudience: env.MCP_OAUTH_AUDIENCE?.trim() || undefined,
+    publicUrl: env.MCP_PUBLIC_URL?.trim()
+      ? validateUrl(env.MCP_PUBLIC_URL, "MCP_PUBLIC_URL")
+      : undefined,
+    rateLimitRpm: Math.max(
+      1,
+      parsePositiveInt(env.MCP_RATE_LIMIT_RPM, 120, "MCP_RATE_LIMIT_RPM")
+    ),
+    circuitBreakerThreshold: Math.max(
+      1,
+      parsePositiveInt(
+        env.MCP_CIRCUIT_BREAKER_THRESHOLD,
+        5,
+        "MCP_CIRCUIT_BREAKER_THRESHOLD"
+      )
+    ),
+    circuitBreakerCooldownMs: Math.max(
+      1000,
+      parsePositiveInt(
+        env.MCP_CIRCUIT_BREAKER_COOLDOWN_MS,
+        30_000,
+        "MCP_CIRCUIT_BREAKER_COOLDOWN_MS"
+      )
+    ),
   };
 }

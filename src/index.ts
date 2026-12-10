@@ -2,42 +2,32 @@
 /**
  * Entrypoint for mcp-server-langfuse.
  *
- * Supports two MCP transports:
+ * Supports:
  * - `stdio` (default): Local subprocess transport for Claude Desktop, Claude Code,
  *   and Codex CLI.
  * - `http`: Stateless Streamable HTTP transport (`POST/GET/DELETE /mcp`) with
- *   optional Bearer token authentication and a `/health` endpoint for ChatGPT
- *   Custom MCP Servers, remote Codex, remote Claude Code, and Docker deployments.
+ *   Bearer or OAuth 2.1 (RFC 9728 Protected Resource Metadata) authentication,
+ *   per-client token-bucket rate limiting, and `/health` probe.
  */
 
 import http from "node:http";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { Langfuse } from "langfuse";
+import {
+  buildProtectedResourceMetadata,
+  buildWwwAuthenticateHeader,
+  verifyHttpAuth,
+} from "./auth.js";
 import { loadConfig, type ServerConfig } from "./config.js";
+import { LangfuseProjectRegistry } from "./langfuse-client.js";
+import { TokenBucketRateLimiter } from "./resilience.js";
 import {
   createLangfuseMcpServer,
   SERVER_NAME,
   SERVER_VERSION,
 } from "./server.js";
+import { SelfTracer } from "./telemetry.js";
 
-/**
- * Validates optional Bearer token authentication on HTTP requests.
- */
-function isAuthorized(
-  req: http.IncomingMessage,
-  authToken?: string
-): boolean {
-  if (!authToken) return true;
-  const header = req.headers.authorization;
-  if (!header) return false;
-  const [scheme, token] = header.split(" ");
-  return scheme?.toLowerCase() === "bearer" && token === authToken;
-}
-
-/**
- * Reads and parses a JSON HTTP request body with a 2 MB safety cap.
- */
 async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
@@ -56,33 +46,37 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-/**
- * Starts the MCP server over stdio for local desktop/CLI clients.
- */
 async function startStdio(
-  langfuse: Langfuse,
-  config: ServerConfig
+  registry: LangfuseProjectRegistry,
+  config: ServerConfig,
+  tracer: SelfTracer
 ): Promise<() => Promise<void>> {
-  const server = createLangfuseMcpServer(langfuse, config);
+  const server = createLangfuseMcpServer(registry, config, tracer);
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error(
-    `[${SERVER_NAME}] v${SERVER_VERSION} running on stdio (Langfuse: ${config.langfuseBaseUrl}, default label: ${config.defaultPromptLabel})`
+    `[${SERVER_NAME}] v${SERVER_VERSION} running on stdio (projects: ${registry.listProfiles().map((p) => p.name).join(", ")}, readOnly: ${config.readOnly}, selfTrace: ${config.selfTrace})`
   );
   return async () => {
     await server.close();
   };
 }
 
-/**
- * Starts the MCP server over Streamable HTTP for ChatGPT, Codex, and Claude Code.
- */
 async function startHttp(
-  langfuse: Langfuse,
-  config: ServerConfig
+  registry: LangfuseProjectRegistry,
+  config: ServerConfig,
+  tracer: SelfTracer
 ): Promise<() => Promise<void>> {
+  const rateLimiter = new TokenBucketRateLimiter(config.rateLimitRpm);
+  const authConfig = {
+    authToken: config.authToken,
+    oauthIssuer: config.oauthIssuer,
+    oauthAudience: config.oauthAudience,
+    publicUrl: config.publicUrl,
+    httpPath: config.httpPath,
+  };
+
   const httpServer = http.createServer(async (req, res) => {
-    // Minimal CORS headers for browser-based MCP inspectors and remote clients
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
     res.setHeader(
@@ -96,9 +90,11 @@ async function startHttp(
       return;
     }
 
-    const requestUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const requestUrl = new URL(
+      req.url ?? "/",
+      `http://${req.headers.host ?? "localhost"}`
+    );
 
-    // Unauthenticated health probe for Docker / Cloudflare Tunnel / Tailscale
     if (requestUrl.pathname === "/health" && req.method === "GET") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
@@ -108,8 +104,27 @@ async function startHttp(
           version: SERVER_VERSION,
           transport: "streamable-http",
           mcpPath: config.httpPath,
+          readOnly: config.readOnly,
+          apiVersion: config.apiVersion,
+          projects: registry.listProfiles(),
         })
       );
+      return;
+    }
+
+    // RFC 9728 OAuth 2.1 Protected Resource Metadata for ChatGPT / Codex remote MCP
+    if (
+      requestUrl.pathname === "/.well-known/oauth-protected-resource" &&
+      req.method === "GET"
+    ) {
+      const metadata = buildProtectedResourceMetadata(authConfig);
+      if (!metadata) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "OAuth 2.1 issuer not configured" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(metadata));
       return;
     }
 
@@ -119,17 +134,33 @@ async function startHttp(
       return;
     }
 
-    if (!isAuthorized(req, config.authToken)) {
+    const auth = verifyHttpAuth(req, authConfig);
+    if (!auth.authorized) {
       res.writeHead(401, {
         "Content-Type": "application/json",
-        "WWW-Authenticate": 'Bearer realm="mcp-server-langfuse"',
+        "WWW-Authenticate": buildWwwAuthenticateHeader(authConfig),
       });
       res.end(JSON.stringify({ error: "Unauthorized" }));
       return;
     }
 
-    // Stateless per-request transport isolates concurrent remote clients
-    const mcpServer = createLangfuseMcpServer(langfuse, config);
+    const limitDecision = rateLimiter.consume(auth.clientKey);
+    res.setHeader("X-RateLimit-Remaining", String(limitDecision.remaining));
+    if (!limitDecision.allowed) {
+      res.writeHead(429, {
+        "Content-Type": "application/json",
+        "Retry-After": String(limitDecision.retryAfterSeconds),
+      });
+      res.end(
+        JSON.stringify({
+          error: "Too Many Requests",
+          retryAfterSeconds: limitDecision.retryAfterSeconds,
+        })
+      );
+      return;
+    }
+
+    const mcpServer = createLangfuseMcpServer(registry, config, tracer);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
@@ -168,7 +199,7 @@ async function startHttp(
   });
 
   console.error(
-    `[${SERVER_NAME}] v${SERVER_VERSION} listening on http://${config.httpHost}:${config.httpPort}${config.httpPath} (health: /health, auth: ${config.authToken ? "Bearer" : "none"})`
+    `[${SERVER_NAME}] v${SERVER_VERSION} listening on http://${config.httpHost}:${config.httpPort}${config.httpPath} (health: /health, rateLimit: ${config.rateLimitRpm} rpm, readOnly: ${config.readOnly})`
   );
 
   return async () => {
@@ -180,16 +211,21 @@ async function startHttp(
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const langfuse = new Langfuse({
+  const registry = new LangfuseProjectRegistry(config);
+  const tracer = new SelfTracer({
+    enabled: config.selfTrace,
+    baseUrl: config.langfuseBaseUrl,
     publicKey: config.langfusePublicKey,
     secretKey: config.langfuseSecretKey,
-    baseUrl: config.langfuseBaseUrl,
+    serviceName: SERVER_NAME,
+    serviceVersion: SERVER_VERSION,
+    transport: config.transport,
   });
 
   const stopTransport =
     config.transport === "http"
-      ? await startHttp(langfuse, config)
-      : await startStdio(langfuse, config);
+      ? await startHttp(registry, config, tracer)
+      : await startStdio(registry, config, tracer);
 
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
@@ -198,7 +234,7 @@ async function main(): Promise<void> {
     console.error(`[${SERVER_NAME}] Received ${signal}, shutting down cleanly...`);
     try {
       await stopTransport();
-      await langfuse.shutdownAsync();
+      await registry.shutdownAll();
     } catch (err) {
       console.error(`[${SERVER_NAME}] Shutdown error:`, err);
     } finally {

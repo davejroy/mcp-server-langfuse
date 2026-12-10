@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import {
+  buildProtectedResourceMetadata,
+  buildWwwAuthenticateHeader,
+} from "../src/auth.js";
 import { loadConfig } from "../src/config.js";
+import { CircuitBreaker, TokenBucketRateLimiter } from "../src/resilience.js";
 import {
   extractVariables,
   lintPromptTemplate,
@@ -50,8 +55,7 @@ describe("mapWithConcurrency", () => {
 describe("resolveTimeRange", () => {
   it("defaults to a bounded 24-hour ISO window", () => {
     const { fromTimestamp, toTimestamp } = resolveTimeRange();
-    const diffMs =
-      Date.parse(toTimestamp) - Date.parse(fromTimestamp);
+    const diffMs = Date.parse(toTimestamp) - Date.parse(fromTimestamp);
     assert.ok(Math.abs(diffMs - 24 * 60 * 60 * 1000) < 5000);
   });
 });
@@ -61,23 +65,78 @@ describe("loadConfig", () => {
     assert.throws(() => loadConfig({}), /LANGFUSE_PUBLIC_KEY/);
   });
 
-  it("loads valid stdio and http configurations with defaults", () => {
+  it("loads multi-project, read-only, allowlist, OAuth, and resilience settings", () => {
     const cfg = loadConfig({
-      LANGFUSE_PUBLIC_KEY: "pk-lf-test",
-      LANGFUSE_SECRET_KEY: "sk-lf-test",
+      LANGFUSE_PUBLIC_KEY: "pk-lf-prod",
+      LANGFUSE_SECRET_KEY: "sk-lf-prod",
       LANGFUSE_BASEURL: "https://langfuse.internal.example/",
+      LANGFUSE_DEFAULT_PROJECT: "prod",
+      LANGFUSE_PROJECTS_JSON: JSON.stringify({
+        staging: {
+          publicKey: "pk-lf-stg",
+          secretKey: "sk-lf-stg",
+          baseUrl: "https://staging.langfuse.internal.example",
+        },
+      }),
+      LANGFUSE_API_VERSION: "auto",
+      MCP_READ_ONLY: "true",
+      MCP_ENABLED_TOOLS: "get-prompts, list-traces",
+      MCP_SELF_TRACE: "true",
       MCP_TRANSPORT: "http",
       MCP_HTTP_PORT: "4000",
-      MCP_AUTH_TOKEN: "secret-token",
+      MCP_RATE_LIMIT_RPM: "60",
+      MCP_OAUTH_ISSUER: "https://auth.example.com/application/o/mcp/",
+      MCP_PUBLIC_URL: "https://mcp.example.com",
     });
 
-    assert.equal(cfg.langfuseBaseUrl, "https://langfuse.internal.example");
-    assert.equal(cfg.transport, "http");
-    assert.equal(cfg.httpPort, 4000);
-    assert.equal(cfg.httpPath, "/mcp");
-    assert.equal(cfg.defaultPromptLabel, "production");
-    assert.equal(cfg.promptCacheTtlSeconds, 60);
-    assert.equal(cfg.maxConcurrency, 5);
-    assert.equal(cfg.authToken, "secret-token");
+    assert.equal(cfg.defaultProject, "prod");
+    assert.deepEqual(Object.keys(cfg.projects).sort(), ["prod", "staging"]);
+    assert.equal(cfg.readOnly, true);
+    assert.equal(cfg.enabledTools?.has("get-prompts"), true);
+    assert.equal(cfg.enabledTools?.has("create-prompt"), false);
+    assert.equal(cfg.selfTrace, true);
+    assert.equal(cfg.rateLimitRpm, 60);
+    assert.equal(cfg.oauthIssuer, "https://auth.example.com/application/o/mcp");
+  });
+});
+
+describe("resilience primitives", () => {
+  it("enforces token-bucket rate limits and computes retryAfterSeconds", () => {
+    const limiter = new TokenBucketRateLimiter(2);
+    const t0 = 1_000_000;
+    assert.equal(limiter.consume("client-a", t0).allowed, true);
+    assert.equal(limiter.consume("client-a", t0).allowed, true);
+    const denied = limiter.consume("client-a", t0);
+    assert.equal(denied.allowed, false);
+    assert.ok(denied.retryAfterSeconds >= 1);
+  });
+
+  it("opens circuit breaker after threshold failures and recovers after cooldown", async () => {
+    const breaker = new CircuitBreaker(2, 50);
+    await assert.rejects(() => breaker.execute(async () => { throw new Error("boom"); }));
+    await assert.rejects(() => breaker.execute(async () => { throw new Error("boom"); }));
+    assert.equal(breaker.getState(), "OPEN");
+    await assert.rejects(() => breaker.execute(async () => "nope"), /circuit breaker is OPEN/);
+    await new Promise((r) => setTimeout(r, 60));
+    const recovered = await breaker.execute(async () => "ok");
+    assert.equal(recovered, "ok");
+    assert.equal(breaker.getState(), "CLOSED");
+  });
+});
+
+describe("OAuth 2.1 RFC 9728 metadata", () => {
+  it("builds protected resource metadata and WWW-Authenticate header", () => {
+    const authCfg = {
+      oauthIssuer: "https://auth.example.com/issuer",
+      publicUrl: "https://mcp.example.com",
+      httpPath: "/mcp",
+    };
+    const meta = buildProtectedResourceMetadata(authCfg);
+    assert.equal(meta?.resource, "https://mcp.example.com/mcp");
+    assert.deepEqual(meta?.authorization_servers, ["https://auth.example.com/issuer"]);
+    assert.match(
+      buildWwwAuthenticateHeader(authCfg),
+      /resource_metadata="https:\/\/mcp\.example\.com\/\.well-known\/oauth-protected-resource"/
+    );
   });
 });

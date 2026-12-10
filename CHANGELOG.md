@@ -4,38 +4,29 @@ All notable changes, improvements, and fixes to `mcp-server-langfuse` are docume
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [2.1.0] - 2026-12-10
+
+### Added
+- **Langfuse v4 / v2 Read API Adapter with Automatic v1 Fallback (`src/langfuse-client.ts`):** `list-observations` and `get-daily-metrics` try Langfuse v4's high-performance `/api/public/v2/observations` and `/api/public/v2/metrics` endpoints first (`LANGFUSE_API_VERSION=auto|v4|v1`) and fall back transparently to v1 SDK endpoints on self-hosted Langfuse v3.
+- **OpenTelemetry Self-Tracing (`src/telemetry.ts`):** Opt-in zero-dependency OTLP/HTTP JSON span exporter (`MCP_SELF_TRACE=true`) sending every MCP tool call to `${LANGFUSE_BASEURL}/api/public/otel/v1/traces` with the `x-langfuse-ingestion-version: 4` header.
+- **Read-Only Safety Mode & Tool Allowlists (`src/config.ts`, `src/server.ts`):** Added `MCP_READ_ONLY=true` to strip all write/mutation tools and `MCP_ENABLED_TOOLS` to restrict exposed tools to an explicit allowlist.
+- **OAuth 2.1 (RFC 9728) Protected Resource Metadata (`src/auth.ts`, `src/index.ts`):** Added `GET /.well-known/oauth-protected-resource`, `WWW-Authenticate` `resource_metadata` discovery headers, and JWT issuer/audience/expiry checks for ChatGPT and Codex remote MCP OAuth flows.
+- **MCP Native Resources & Resource Templates (`src/server.ts`):** Added `langfuse://health`, `langfuse://prompts/{name}/{label}`, `langfuse://traces/{traceId}`, and `langfuse://datasets/{name}`.
+- **Langfuse Skill Management Tools (`src/server.ts`):** Added `list-skills` and `get-skill` for progressive discovery and loading of versioned skills tagged in Langfuse.
+- **Automated Dataset Experiment Runner (`run-dataset-experiment`):** Runs a Langfuse prompt version against dataset items via the Langfuse AI Gateway, logs traces, and links dataset run items in one tool call.
+- **Rate Limiting & Circuit Breaker (`src/resilience.ts`):** Added per-client `TokenBucketRateLimiter` (HTTP 429 + `Retry-After`) and per-project `CircuitBreaker` to protect self-hosted ClickHouse/PostgreSQL instances from runaway agent loops.
+- **Multi-Project / Environment Switching (`src/langfuse-client.ts`):** Added `LANGFUSE_PROJECTS_JSON` + `list-projects` tool and an optional `project` selector across tools.
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** Added automated Node 20/22 typecheck, unit tests, dependency audit, and Docker build/GHCR publish workflow.
+
 ## [2.0.0] - 2026-12-10
 
 ### Added
-- **Dual MCP Transport (`stdio` + Stateless Streamable HTTP):** Added `StreamableHTTPServerTransport` support in `src/index.ts` alongside `StdioServerTransport` (controlled via `MCP_TRANSPORT=stdio|http`), with optional Bearer token authentication (`MCP_AUTH_TOKEN`), CORS headers, and an unauthenticated `/health` probe for container/proxy health checks.
-- **Multi-Client Configurations (`configs/`):** Added ready-to-use setup templates and documentation for **Claude Desktop** (`configs/claude-desktop.json`), **Claude Code** (`configs/claude-code.mcp.json`), **OpenAI Codex** (`configs/codex-config.toml`), and **ChatGPT Custom MCP Servers** (`configs/chatgpt-mcp-setup.md`).
-- **Prompt Lifecycle Write & Promotion Tools (`src/server.ts`):**
-  - `create-prompt`: Create versioned text or chat prompts with labels, tags, model `config`, and commit messages.
-  - `promote-prompt-label`: Promote or roll back specific prompt versions across labels (e.g., `staging` -> `production`) without code deploys.
-- **Observability & Analytics Tools (`src/server.ts`):**
-  - `list-traces` and `get-trace`: Bounded-window trace listing and full trace inspection with nested observations and scores.
-  - `list-observations`: Bounded-window `GENERATION`, `SPAN`, and `EVENT` inspection with optional severity `level` filtering.
-  - `list-sessions` and `get-session`: Multi-turn conversation and agent workflow session inspection.
-  - `get-daily-metrics`: Pre-aggregated daily spend, token usage, and trace/model analytics via Langfuse's Metrics API.
-- **Evaluation & Dataset Automation Tools (`src/server.ts`):**
-  - `create-score`, `list-scores`, and `list-score-configs`: Attach `NUMERIC`, `CATEGORICAL`, and `BOOLEAN` scores with optional `configId`, `observationId`, and idempotency `id`.
-  - `list-datasets`, `list-dataset-runs`, and `promote-trace-to-dataset`: Convert production or failed traces directly into regression dataset items linked via `sourceTraceId`.
-- **Self-Hosted Operations & Audit Tools (`src/server.ts`):**
-  - `check-ai-gateway`: Validates `LANGFUSE_AI_GATEWAY_PUBLIC_URL` (checking TLS and catching `localhost:3031` defaults) and discovers available `<connection>:<model>` routes via `/openai/v1/models`.
-  - `audit-langfuse-health`: Audits `/api/public/health`, project metadata, recent `ERROR` observations, prompt label hygiene, unscored/untagged traces, and AI Gateway readiness with prioritized recommendations.
-- **Production Hardening & Deployment:**
-  - `src/config.ts`: Fail-fast environment variable validation for Langfuse credentials, base URLs, caching, concurrency, and HTTP transport settings.
-  - Graceful `SIGINT`/`SIGTERM` shutdown calling `langfuse.shutdownAsync()`.
-  - Multi-stage `Dockerfile` and resource-bounded `docker-compose.yml` for self-hosted Streamable HTTP deployments.
-  - Automated unit test suite (`test/utils.test.ts`) using Node's built-in `node:test` runner.
-- **Contributor Scaffolding:** Added `CONTRIBUTING.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/bug_report.md`, and `.github/ISSUE_TEMPLATE/feature_request.md`.
+- **Dual MCP Transport (`stdio` + Stateless Streamable HTTP):** Added `StreamableHTTPServerTransport` support alongside `StdioServerTransport` with optional Bearer auth (`MCP_AUTH_TOKEN`), CORS headers, and `/health` probe.
+- **Multi-Client Configurations (`configs/`):** Added setup templates for Claude Desktop, Claude Code, OpenAI Codex, and ChatGPT Custom MCP Servers.
+- **Prompt Lifecycle, Observability, Evaluation, Dataset & Ops Tools:** Added `create-prompt`, `promote-prompt-label`, `list-traces`, `get-trace`, `list-observations`, `list-sessions`, `get-session`, `get-daily-metrics`, `create-score`, `list-scores`, `list-score-configs`, `list-datasets`, `list-dataset-runs`, `promote-trace-to-dataset`, `check-ai-gateway`, and `audit-langfuse-health`.
+- **Production Hardening & Contributor Scaffolding:** Added `src/config.ts`, graceful `SIGINT`/`SIGTERM` shutdown, `Dockerfile`, `docker-compose.yml`, `test/utils.test.ts`, `CONTRIBUTING.md`, and GitHub PR/issue templates.
 
 ### Fixed
-- **Eliminated N+1 Uncached Prompt Storm (`src/server.ts`):** Replaced unbounded `Promise.all` with `cacheTtlSeconds: 0` in `listPromptsHandler` with bounded concurrency (`LANGFUSE_MAX_CONCURRENCY`, default `5`), configurable SDK caching (`LANGFUSE_CACHE_TTL_SECONDS`, default `60`), and per-prompt error isolation.
-- **Removed Hardcoded `production` Label & Double-Fetch Fallback (`src/server.ts`):** Made the default label configurable (`LANGFUSE_DEFAULT_LABEL`), added `label`, `version`, and `tag` parameters to prompt tools, fixed the chat-then-text double fetch that previously swallowed auth/network errors, and surfaced `prompt.config` alongside compiled messages.
-- **Fixed Mustache Variable Extraction & Added Linting (`src/utils.ts`):** Updated `VARIABLE_REGEX` to support digits (`^[a-zA-Z][a-zA-Z0-9_]*$`), trimmed whitespace inside `{{ var }}`, and added `lintPromptTemplate()` to flag unclosed and multiline placeholders.
-- **Fixed Package Metadata & CLI Execution (`package.json`, `src/index.ts`):** Added `#!/usr/bin/env node` shebang, fixed `main` (`build/src/index.js`) and `repository.url` (previously `"hu"`), added `engines.node >= 18.18.0`, and added `typecheck`, `start`, `start:http`, and `test` npm scripts.
-
-### Changed
-- Upgraded `@modelcontextprotocol/sdk` from `^1.5.0` to `1.11.4` to enable `StreamableHTTPServerTransport` while remaining compatible with `zod@^3.24.2` and Node 18+.
-- Refactored monolithic `src/index.ts` into modular `src/config.ts`, `src/utils.ts`, `src/server.ts`, and `src/index.ts` with JSDoc documentation throughout.
+- Eliminated the N+1 uncached prompt fetch storm in `listPromptsHandler` via bounded concurrency and SDK caching.
+- Removed hardcoded `production` label restriction and fixed double-fetch chat/text fallback and mustache variable regex.
+- Fixed `package.json` metadata (`main`, `repository.url`, `engines`) and added `#!/usr/bin/env node` shebang.

@@ -1,4 +1,7 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import {
+  McpServer,
+  ResourceTemplate,
+} from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   ListPromptsRequestSchema,
   ListPromptsRequest,
@@ -6,10 +9,13 @@ import {
   GetPromptRequestSchema,
   GetPromptRequest,
   GetPromptResult,
+  CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
-import { ChatPromptClient, Langfuse, TextPromptClient } from "langfuse";
-import { z } from "zod";
+import { ChatPromptClient, TextPromptClient } from "langfuse";
+import { z, type ZodRawShape } from "zod";
 import type { ServerConfig } from "./config.js";
+import type { LangfuseProjectRegistry } from "./langfuse-client.js";
+import type { SelfTracer } from "./telemetry.js";
 import {
   errorResult,
   extractVariables,
@@ -20,19 +26,22 @@ import {
 } from "./utils.js";
 
 export const SERVER_NAME = "mcp-server-langfuse";
-export const SERVER_VERSION = "2.0.0";
+export const SERVER_VERSION = "2.1.0";
+
+type ToolAccess = "read" | "write";
 
 /**
- * Creates a configured Langfuse MCP server instance with full prompt lifecycle,
- * observability, evaluation scoring, dataset automation, AI Gateway checks,
- * and health audit tools.
- *
- * Stateless HTTP requests should invoke this factory per request so concurrent
- * ChatGPT, Codex, and Claude Code clients remain isolated.
+ * Creates a configured Langfuse MCP server instance with:
+ * - Native MCP Prompts & MCP Resources (`langfuse://` URIs)
+ * - Read-only safety mode (`MCP_READ_ONLY`) & tool allowlisting (`MCP_ENABLED_TOOLS`)
+ * - Multi-project switching, circuit breaker protection, and OTLP self-tracing
+ * - Prompt lifecycle, Skill management, Observability (v4/v2 with v1 fallback),
+ *   Scoring, Dataset Experiment runner, AI Gateway checks, and Health Audit
  */
 export function createLangfuseMcpServer(
-  langfuse: Langfuse,
-  config: ServerConfig
+  registry: LangfuseProjectRegistry,
+  config: ServerConfig,
+  tracer: SelfTracer
 ): McpServer {
   const server = new McpServer(
     {
@@ -42,21 +51,46 @@ export function createLangfuseMcpServer(
     {
       capabilities: {
         prompts: {},
+        resources: {},
       },
     }
   );
+
+  /**
+   * Registers a tool only if permitted by `MCP_READ_ONLY` and `MCP_ENABLED_TOOLS`,
+   * automatically wrapping execution in OpenTelemetry self-tracing.
+   */
+  function registerTool<T extends ZodRawShape>(
+    name: string,
+    access: ToolAccess,
+    description: string,
+    schema: T,
+    handler: (args: z.infer<z.ZodObject<T>>) => Promise<CallToolResult>
+  ): void {
+    if (config.readOnly && access === "write") {
+      return;
+    }
+    if (config.enabledTools && !config.enabledTools.has(name)) {
+      return;
+    }
+    server.tool(name, description, schema, async (args) => {
+      const projectName =
+        typeof (args as Record<string, unknown>).project === "string"
+          ? ((args as Record<string, unknown>).project as string)
+          : registry.defaultProjectName;
+      return tracer.traceTool(name, projectName, () =>
+        handler(args as z.infer<z.ZodObject<T>>)
+      );
+    });
+  }
 
   // ---------------------------------------------------------------------------
   // MCP Native Prompts Protocol Handlers (prompts/list & prompts/get)
   // ---------------------------------------------------------------------------
 
-  /**
-   * Lists available prompts with bounded concurrency and SDK caching enabled,
-   * eliminating the N+1 uncached request storm against self-hosted Langfuse.
-   */
   async function listPromptsHandler(
     request: ListPromptsRequest,
-    overrides?: { label?: string; tag?: string; name?: string }
+    overrides?: { label?: string; tag?: string; name?: string; project?: string }
   ): Promise<ListPromptsResult> {
     const cursor = request.params?.cursor;
     const page = cursor ? Number(cursor) : 1;
@@ -64,24 +98,29 @@ export function createLangfuseMcpServer(
       throw new Error("Cursor must be a positive integer page number.");
     }
 
+    const ctx = registry.get(overrides?.project);
     const label = overrides?.label ?? config.defaultPromptLabel;
-    const res = await langfuse.api.promptsList({
-      limit: 50,
-      page,
-      label: label || undefined,
-      tag: overrides?.tag,
-      name: overrides?.name,
-    });
+    const res = await ctx.breaker.execute(() =>
+      ctx.client.api.promptsList({
+        limit: 50,
+        page,
+        label: label || undefined,
+        tag: overrides?.tag,
+        name: overrides?.name,
+      })
+    );
 
     const prompts = await mapWithConcurrency(
       res.data,
       config.maxConcurrency,
       async (meta) => {
         try {
-          const prompt = await langfuse.getPrompt(meta.name, undefined, {
-            label: label || undefined,
-            cacheTtlSeconds: config.promptCacheTtlSeconds,
-          });
+          const prompt = await ctx.breaker.execute(() =>
+            ctx.client.getPrompt(meta.name, undefined, {
+              label: label || undefined,
+              cacheTtlSeconds: config.promptCacheTtlSeconds,
+            })
+          );
           const serialized =
             typeof prompt.prompt === "string"
               ? prompt.prompt
@@ -97,7 +136,7 @@ export function createLangfuseMcpServer(
           };
         } catch (err) {
           console.error(
-            `[mcp-server-langfuse] Skipping prompt metadata enrichment for "${meta.name}":`,
+            `[${SERVER_NAME}] Skipping prompt metadata enrichment for "${meta.name}":`,
             err
           );
           return {
@@ -111,21 +150,17 @@ export function createLangfuseMcpServer(
 
     return {
       prompts,
-      nextCursor:
-        res.meta.totalPages > page ? String(page + 1) : undefined,
+      nextCursor: res.meta.totalPages > page ? String(page + 1) : undefined,
     };
   }
 
-  /**
-   * Retrieves and compiles a single Langfuse prompt (chat or text) in a single
-   * API/cache round-trip without swallowing authentication or network errors.
-   */
   async function getPromptHandler(
     request: GetPromptRequest,
-    overrides?: { label?: string; version?: number }
+    overrides?: { label?: string; version?: number; project?: string }
   ): Promise<{
     mcpResult: GetPromptResult;
     metadata: {
+      project: string;
       name: string;
       version: number;
       type: string;
@@ -137,17 +172,16 @@ export function createLangfuseMcpServer(
   }> {
     const promptName = request.params.name;
     const args = request.params.arguments ?? {};
+    const ctx = registry.get(overrides?.project);
 
-    const prompt = (await langfuse.getPrompt(
-      promptName,
-      overrides?.version,
-      {
+    const prompt = (await ctx.breaker.execute(() =>
+      ctx.client.getPrompt(promptName, overrides?.version, {
         label:
           overrides?.version !== undefined
             ? undefined
             : overrides?.label ?? config.defaultPromptLabel,
         cacheTtlSeconds: config.promptCacheTtlSeconds,
-      }
+      })
     )) as ChatPromptClient | TextPromptClient;
 
     const rawSerialized =
@@ -163,10 +197,7 @@ export function createLangfuseMcpServer(
         role: ["ai", "assistant"].includes(msg.role) ? "assistant" : "user",
         content: {
           type: "text" as const,
-          text:
-            msg.role === "system"
-              ? `[system]\n${msg.content}`
-              : msg.content,
+          text: msg.role === "system" ? `[system]\n${msg.content}` : msg.content,
         },
       }));
     } else {
@@ -182,6 +213,7 @@ export function createLangfuseMcpServer(
     return {
       mcpResult: { messages },
       metadata: {
+        project: ctx.name,
         name: prompt.name,
         version: prompt.version,
         type: prompt.type,
@@ -202,17 +234,134 @@ export function createLangfuseMcpServer(
   });
 
   // ---------------------------------------------------------------------------
-  // 1. Prompt Management Tools (Read, Write, Promote)
+  // MCP Native Resources & Resource Templates (langfuse:// URIs)
   // ---------------------------------------------------------------------------
 
-  server.tool(
+  server.resource(
+    "langfuse-health",
+    "langfuse://health",
+    async (uri) => {
+      const ctx = registry.get();
+      const health = await ctx.breaker.execute(() =>
+        ctx.client.api.healthHealth()
+      );
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "application/json",
+            text: JSON.stringify(
+              {
+                baseUrl: ctx.profile.baseUrl,
+                health,
+                profiles: registry.listProfiles(),
+                readOnly: config.readOnly,
+                apiVersion: config.apiVersion,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
+  server.resource(
+    "langfuse-prompt",
+    new ResourceTemplate("langfuse://prompts/{name}/{label}", {
+      list: undefined,
+    }),
+    async (uri, variables) => {
+      const name = String(variables.name);
+      const label = String(variables.label || config.defaultPromptLabel);
+      const { mcpResult, metadata } = await getPromptHandler(
+        { method: "prompts/get", params: { name } },
+        { label }
+      );
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "application/json",
+            text: JSON.stringify({ metadata, ...mcpResult }, null, 2),
+          },
+        ],
+      };
+    }
+  );
+
+  server.resource(
+    "langfuse-trace",
+    new ResourceTemplate("langfuse://traces/{traceId}", { list: undefined }),
+    async (uri, variables) => {
+      const ctx = registry.get();
+      const traceId = String(variables.traceId);
+      const trace = await ctx.breaker.execute(() =>
+        ctx.client.api.traceGet(traceId)
+      );
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "application/json",
+            text: JSON.stringify(trace, null, 2),
+          },
+        ],
+      };
+    }
+  );
+
+  server.resource(
+    "langfuse-dataset",
+    new ResourceTemplate("langfuse://datasets/{name}", { list: undefined }),
+    async (uri, variables) => {
+      const ctx = registry.get();
+      const name = String(variables.name);
+      const dataset = await ctx.breaker.execute(() =>
+        ctx.client.api.datasetsGet(name)
+      );
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "application/json",
+            text: JSON.stringify(dataset, null, 2),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // 0. Multi-Project Profile Discovery
+  // ---------------------------------------------------------------------------
+
+  registerTool(
+    "list-projects",
+    "read",
+    "List configured Langfuse project profiles available to this MCP server (with base URLs and circuit breaker state).",
+    {},
+    async () =>
+      okResult({
+        defaultProject: registry.defaultProjectName,
+        readOnlyMode: config.readOnly,
+        apiVersionMode: config.apiVersion,
+        profiles: registry.listProfiles(),
+      })
+  );
+
+  // ---------------------------------------------------------------------------
+  // 1. Prompt & Skill Management Tools
+  // ---------------------------------------------------------------------------
+
+  registerTool(
     "get-prompts",
-    "List prompts stored in Langfuse with optional label, tag, name, and pagination filters.",
+    "read",
+    "List prompts stored in Langfuse with optional label, tag, name, project, and pagination filters.",
     {
-      cursor: z
-        .string()
-        .optional()
-        .describe("Pagination cursor (page number string, e.g. '2')."),
+      project: z.string().optional().describe("Optional Langfuse project profile name."),
+      cursor: z.string().optional().describe("Pagination cursor (page number string)."),
       label: z
         .string()
         .optional()
@@ -226,7 +375,12 @@ export function createLangfuseMcpServer(
       try {
         const res = await listPromptsHandler(
           { method: "prompts/list", params: { cursor: args.cursor } },
-          { label: args.label, tag: args.tag, name: args.name }
+          {
+            label: args.label,
+            tag: args.tag,
+            name: args.name,
+            project: args.project,
+          }
         );
         return okResult(res);
       } catch (error) {
@@ -235,25 +389,16 @@ export function createLangfuseMcpServer(
     }
   );
 
-  server.tool(
+  registerTool(
     "get-prompt",
-    "Fetch and compile a Langfuse prompt by name, optionally specifying a label, version, and template variables. Also returns prompt config and template lint warnings.",
+    "read",
+    "Fetch and compile a Langfuse prompt by name, optionally specifying label, version, project, and template variables.",
     {
+      project: z.string().optional().describe("Optional Langfuse project profile name."),
       name: z.string().describe("Exact name of the prompt in Langfuse."),
-      label: z
-        .string()
-        .optional()
-        .describe("Prompt label to fetch (e.g. 'production', 'staging', 'latest')."),
-      version: z
-        .number()
-        .int()
-        .positive()
-        .optional()
-        .describe("Specific numeric prompt version (overrides label)."),
-      arguments: z
-        .record(z.string())
-        .optional()
-        .describe('Template variables as key-value pairs, e.g. {"alert_id": "123"}.'),
+      label: z.string().optional().describe("Prompt label (e.g. 'production', 'staging', 'latest')."),
+      version: z.number().int().positive().optional().describe("Specific numeric prompt version."),
+      arguments: z.record(z.string()).optional().describe("Template variables as key-value pairs."),
     },
     async (args) => {
       try {
@@ -262,7 +407,7 @@ export function createLangfuseMcpServer(
             method: "prompts/get",
             params: { name: args.name, arguments: args.arguments },
           },
-          { label: args.label, version: args.version }
+          { label: args.label, version: args.version, project: args.project }
         );
         return okResult({ ...mcpResult, metadata });
       } catch (error) {
@@ -271,41 +416,32 @@ export function createLangfuseMcpServer(
     }
   );
 
-  server.tool(
+  registerTool(
     "create-prompt",
+    "write",
     "Create a new versioned text or chat prompt in Langfuse with optional labels, tags, model config, and commit message.",
     {
+      project: z.string().optional().describe("Optional Langfuse project profile name."),
       name: z.string().min(1).describe("Prompt name."),
       type: z.enum(["text", "chat"]).describe("Prompt format: 'text' or 'chat'."),
-      textPrompt: z
-        .string()
-        .optional()
-        .describe("Prompt body when type is 'text'."),
+      textPrompt: z.string().optional().describe("Prompt body when type is 'text'."),
       chatPrompt: z
         .array(
           z.object({
-            role: z.string().describe("Message role (system, user, assistant)."),
-            content: z.string().describe("Message content."),
+            role: z.string(),
+            content: z.string(),
           })
         )
         .optional()
         .describe("Ordered message array when type is 'chat'."),
-      labels: z
-        .array(z.string())
-        .optional()
-        .describe("Labels to attach (e.g. ['staging'] or ['production'])."),
-      tags: z.array(z.string()).optional().describe("Tags for grouping prompts."),
-      config: z
-        .record(z.unknown())
-        .optional()
-        .describe("Optional model configuration (model, temperature, max_tokens)."),
-      commitMessage: z
-        .string()
-        .optional()
-        .describe("Commit message describing this prompt revision."),
+      labels: z.array(z.string()).optional(),
+      tags: z.array(z.string()).optional(),
+      config: z.record(z.unknown()).optional(),
+      commitMessage: z.string().optional(),
     },
     async (args) => {
       try {
+        const ctx = registry.get(args.project);
         if (args.type === "text") {
           if (!args.textPrompt) {
             return errorResult(
@@ -314,15 +450,17 @@ export function createLangfuseMcpServer(
             );
           }
           const lint = lintPromptTemplate(args.textPrompt);
-          const created = await langfuse.api.promptsCreate({
-            type: "text",
-            name: args.name,
-            prompt: args.textPrompt,
-            labels: args.labels,
-            tags: args.tags,
-            config: args.config,
-            commitMessage: args.commitMessage,
-          });
+          const created = await ctx.breaker.execute(() =>
+            ctx.client.api.promptsCreate({
+              type: "text",
+              name: args.name,
+              prompt: args.textPrompt!,
+              labels: args.labels,
+              tags: args.tags,
+              config: args.config,
+              commitMessage: args.commitMessage,
+            })
+          );
           return okResult({ prompt: created, lint });
         }
 
@@ -333,15 +471,17 @@ export function createLangfuseMcpServer(
           );
         }
         const lint = lintPromptTemplate(JSON.stringify(args.chatPrompt));
-        const created = await langfuse.api.promptsCreate({
-          type: "chat",
-          name: args.name,
-          prompt: args.chatPrompt,
-          labels: args.labels,
-          tags: args.tags,
-          config: args.config,
-          commitMessage: args.commitMessage,
-        });
+        const created = await ctx.breaker.execute(() =>
+          ctx.client.api.promptsCreate({
+            type: "chat",
+            name: args.name,
+            prompt: args.chatPrompt!,
+            labels: args.labels,
+            tags: args.tags,
+            config: args.config,
+            commitMessage: args.commitMessage,
+          })
+        );
         return okResult({ prompt: created, lint });
       } catch (error) {
         return errorResult(`Failed to create prompt '${args.name}'`, error);
@@ -349,23 +489,23 @@ export function createLangfuseMcpServer(
     }
   );
 
-  server.tool(
+  registerTool(
     "promote-prompt-label",
-    "Promote or rollback a specific Langfuse prompt version by assigning labels (such as 'production' or 'staging') without a code deploy.",
+    "write",
+    "Promote or rollback a specific Langfuse prompt version by assigning labels (e.g. 'production', 'staging') without a code deploy.",
     {
+      project: z.string().optional().describe("Optional Langfuse project profile name."),
       name: z.string().min(1).describe("Prompt name."),
       version: z.number().int().positive().describe("Target version number."),
-      newLabels: z
-        .array(z.string().min(1))
-        .min(1)
-        .describe("Labels to assign to this version (e.g. ['production'])."),
+      newLabels: z.array(z.string().min(1)).min(1).describe("Labels to assign."),
     },
     async (args) => {
       try {
-        const updated = await langfuse.api.promptVersionUpdate(
-          args.name,
-          args.version,
-          { newLabels: args.newLabels }
+        const ctx = registry.get(args.project);
+        const updated = await ctx.breaker.execute(() =>
+          ctx.client.api.promptVersionUpdate(args.name, args.version, {
+            newLabels: args.newLabels,
+          })
         );
         return okResult({
           message: `Updated labels on '${args.name}' v${args.version}.`,
@@ -380,64 +520,138 @@ export function createLangfuseMcpServer(
     }
   );
 
-  // ---------------------------------------------------------------------------
-  // 2. Observability Tools (Traces, Observations, Sessions, Daily Metrics)
-  // ---------------------------------------------------------------------------
-
-  server.tool(
-    "list-traces",
-    "Query Langfuse traces within a bounded time window (defaults to last 24h) filtered by name, userId, sessionId, or tags.",
+  registerTool(
+    "list-skills",
+    "read",
+    "List versioned agent skills stored in Langfuse (filtered by the 'skill' tag or custom skillTag) for progressive disclosure.",
     {
-      fromTimestamp: z
-        .string()
-        .optional()
-        .describe("ISO-8601 start timestamp (defaults to 24h ago)."),
-      toTimestamp: z
-        .string()
-        .optional()
-        .describe("ISO-8601 end timestamp (defaults to now)."),
-      name: z.string().optional().describe("Filter by trace name."),
-      userId: z.string().optional().describe("Filter by user ID."),
-      sessionId: z.string().optional().describe("Filter by session ID."),
-      tags: z.array(z.string()).optional().describe("Filter by trace tags."),
-      limit: z
-        .number()
-        .int()
-        .min(1)
-        .max(100)
-        .default(20)
-        .describe("Maximum traces per page (1-100)."),
-      page: z.number().int().min(1).default(1).describe("Page number."),
+      project: z.string().optional().describe("Optional Langfuse project profile name."),
+      label: z.string().optional().describe("Skill label (defaults to configured default label)."),
+      skillTag: z.string().default("skill").describe("Tag identifying skill entries (default 'skill')."),
+      page: z.number().int().min(1).default(1),
     },
     async (args) => {
       try {
-        const range = resolveTimeRange(args.fromTimestamp, args.toTimestamp, 24);
-        const res = await langfuse.api.traceList({
-          fromTimestamp: range.fromTimestamp,
-          toTimestamp: range.toTimestamp,
-          name: args.name,
-          userId: args.userId,
-          sessionId: args.sessionId,
-          tags: args.tags,
-          limit: args.limit,
-          page: args.page,
+        const ctx = registry.get(args.project);
+        const res = await ctx.breaker.execute(() =>
+          ctx.client.api.promptsList({
+            limit: 50,
+            page: args.page,
+            label: args.label ?? config.defaultPromptLabel,
+            tag: args.skillTag,
+          })
+        );
+        return okResult({
+          project: ctx.name,
+          skillTag: args.skillTag,
+          skills: res.data.map((s) => ({
+            name: s.name,
+            versions: s.versions,
+            labels: s.labels,
+            tags: s.tags,
+            lastUpdatedAt: s.lastUpdatedAt,
+          })),
+          meta: res.meta,
         });
-        return okResult({ timeRange: range, ...res });
+      } catch (error) {
+        return errorResult("Failed to list skills", error);
+      }
+    }
+  );
+
+  registerTool(
+    "get-skill",
+    "read",
+    "Load a specific versioned agent skill (SKILL.md instructions and config metadata) from Langfuse.",
+    {
+      project: z.string().optional().describe("Optional Langfuse project profile name."),
+      name: z.string().min(1).describe("Skill name in Langfuse."),
+      label: z.string().optional().describe("Skill label (defaults to configured default label)."),
+      version: z.number().int().positive().optional().describe("Specific numeric skill version."),
+    },
+    async (args) => {
+      try {
+        const ctx = registry.get(args.project);
+        const skill = (await ctx.breaker.execute(() =>
+          ctx.client.getPrompt(args.name, args.version, {
+            label:
+              args.version !== undefined
+                ? undefined
+                : args.label ?? config.defaultPromptLabel,
+            cacheTtlSeconds: config.promptCacheTtlSeconds,
+          })
+        )) as ChatPromptClient | TextPromptClient;
+        return okResult({
+          project: ctx.name,
+          name: skill.name,
+          version: skill.version,
+          labels: skill.labels,
+          tags: skill.tags,
+          config: skill.config,
+          instructions: skill.prompt,
+        });
+      } catch (error) {
+        return errorResult(`Failed to load skill '${args.name}'`, error);
+      }
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // 2. Observability Tools (Traces, Observations v2/v1, Sessions, Metrics)
+  // ---------------------------------------------------------------------------
+
+  registerTool(
+    "list-traces",
+    "read",
+    "Query Langfuse traces within a bounded time window (defaults to last 24h) filtered by name, userId, sessionId, or tags.",
+    {
+      project: z.string().optional(),
+      fromTimestamp: z.string().optional(),
+      toTimestamp: z.string().optional(),
+      name: z.string().optional(),
+      userId: z.string().optional(),
+      sessionId: z.string().optional(),
+      tags: z.array(z.string()).optional(),
+      limit: z.number().int().min(1).max(100).default(20),
+      page: z.number().int().min(1).default(1),
+    },
+    async (args) => {
+      try {
+        const ctx = registry.get(args.project);
+        const range = resolveTimeRange(args.fromTimestamp, args.toTimestamp, 24);
+        const res = await ctx.breaker.execute(() =>
+          ctx.client.api.traceList({
+            fromTimestamp: range.fromTimestamp,
+            toTimestamp: range.toTimestamp,
+            name: args.name,
+            userId: args.userId,
+            sessionId: args.sessionId,
+            tags: args.tags,
+            limit: args.limit,
+            page: args.page,
+          })
+        );
+        return okResult({ project: ctx.name, timeRange: range, ...res });
       } catch (error) {
         return errorResult("Failed to list traces", error);
       }
     }
   );
 
-  server.tool(
+  registerTool(
     "get-trace",
+    "read",
     "Retrieve full details of a single Langfuse trace by ID, including nested observations, latency, cost, and scores.",
     {
+      project: z.string().optional(),
       traceId: z.string().min(1).describe("Langfuse trace ID."),
     },
     async (args) => {
       try {
-        const trace = await langfuse.api.traceGet(args.traceId);
+        const ctx = registry.get(args.project);
+        const trace = await ctx.breaker.execute(() =>
+          ctx.client.api.traceGet(args.traceId)
+        );
         return okResult(trace);
       } catch (error) {
         return errorResult(`Failed to fetch trace '${args.traceId}'`, error);
@@ -445,56 +659,63 @@ export function createLangfuseMcpServer(
     }
   );
 
-  server.tool(
+  registerTool(
     "list-observations",
-    "Query Langfuse observations (GENERATION, SPAN, EVENT) within a bounded time window to inspect LLM calls, tool executions, and errors.",
+    "read",
+    "Query Langfuse observations (GENERATION, SPAN, EVENT) using v2 Observations API on Langfuse v4 with automatic v1 fallback on v3.",
     {
-      fromStartTime: z
-        .string()
-        .optional()
-        .describe("ISO-8601 start time (defaults to 24h ago)."),
-      toStartTime: z
-        .string()
-        .optional()
-        .describe("ISO-8601 end time (defaults to now)."),
-      traceId: z.string().optional().describe("Filter by parent trace ID."),
-      name: z.string().optional().describe("Filter by observation name."),
-      type: z
-        .enum(["GENERATION", "SPAN", "EVENT"])
-        .optional()
-        .describe("Filter by observation type."),
-      level: z
-        .enum(["DEBUG", "DEFAULT", "WARNING", "ERROR"])
-        .optional()
-        .describe("Optional client-side filter by observation severity level."),
-      limit: z
-        .number()
-        .int()
-        .min(1)
-        .max(100)
-        .default(25)
-        .describe("Maximum observations per page (1-100)."),
-      page: z.number().int().min(1).default(1).describe("Page number."),
+      project: z.string().optional(),
+      fromStartTime: z.string().optional(),
+      toStartTime: z.string().optional(),
+      traceId: z.string().optional(),
+      name: z.string().optional(),
+      type: z.enum(["GENERATION", "SPAN", "EVENT"]).optional(),
+      level: z.enum(["DEBUG", "DEFAULT", "WARNING", "ERROR"]).optional(),
+      limit: z.number().int().min(1).max(100).default(25),
+      page: z.number().int().min(1).default(1),
     },
     async (args) => {
       try {
+        const ctx = registry.get(args.project);
         const range = resolveTimeRange(args.fromStartTime, args.toStartTime, 24);
-        const res = await langfuse.api.observationsGetMany({
+        const params = new URLSearchParams({
           fromStartTime: range.fromTimestamp,
           toStartTime: range.toTimestamp,
-          traceId: args.traceId,
-          name: args.name,
-          type: args.type,
-          limit: args.limit,
-          page: args.page,
+          limit: String(args.limit),
+          page: String(args.page),
         });
-        const filteredData = args.level
-          ? res.data.filter((obs) => obs.level === args.level)
-          : res.data;
+        if (args.traceId) params.set("traceId", args.traceId);
+        if (args.name) params.set("name", args.name);
+        if (args.type) params.set("type", args.type);
+        if (args.level) params.set("level", args.level);
+
+        const result = await registry.fetchV2WithFallback(
+          ctx,
+          `/api/public/v2/observations?${params.toString()}`,
+          async () => {
+            const v1 = await ctx.client.api.observationsGetMany({
+              fromStartTime: range.fromTimestamp,
+              toStartTime: range.toTimestamp,
+              traceId: args.traceId,
+              name: args.name,
+              type: args.type,
+              limit: args.limit,
+              page: args.page,
+            });
+            return {
+              data: args.level
+                ? v1.data.filter((obs) => obs.level === args.level)
+                : v1.data,
+              meta: v1.meta,
+            };
+          }
+        );
+
         return okResult({
+          project: ctx.name,
+          apiVersion: result.apiVersion,
           timeRange: range,
-          data: filteredData,
-          meta: res.meta,
+          ...(result.data as Record<string, unknown>),
         });
       } catch (error) {
         return errorResult("Failed to list observations", error);
@@ -502,50 +723,50 @@ export function createLangfuseMcpServer(
     }
   );
 
-  server.tool(
+  registerTool(
     "list-sessions",
+    "read",
     "List multi-turn agent or workflow sessions in Langfuse within a bounded time window.",
     {
-      fromTimestamp: z
-        .string()
-        .optional()
-        .describe("ISO-8601 start timestamp (defaults to 7 days ago)."),
-      toTimestamp: z
-        .string()
-        .optional()
-        .describe("ISO-8601 end timestamp (defaults to now)."),
+      project: z.string().optional(),
+      fromTimestamp: z.string().optional(),
+      toTimestamp: z.string().optional(),
       limit: z.number().int().min(1).max(100).default(20),
       page: z.number().int().min(1).default(1),
     },
     async (args) => {
       try {
-        const range = resolveTimeRange(
-          args.fromTimestamp,
-          args.toTimestamp,
-          24 * 7
+        const ctx = registry.get(args.project);
+        const range = resolveTimeRange(args.fromTimestamp, args.toTimestamp, 24 * 7);
+        const res = await ctx.breaker.execute(() =>
+          ctx.client.api.sessionsList({
+            fromTimestamp: range.fromTimestamp,
+            toTimestamp: range.toTimestamp,
+            limit: args.limit,
+            page: args.page,
+          })
         );
-        const res = await langfuse.api.sessionsList({
-          fromTimestamp: range.fromTimestamp,
-          toTimestamp: range.toTimestamp,
-          limit: args.limit,
-          page: args.page,
-        });
-        return okResult({ timeRange: range, ...res });
+        return okResult({ project: ctx.name, timeRange: range, ...res });
       } catch (error) {
         return errorResult("Failed to list sessions", error);
       }
     }
   );
 
-  server.tool(
+  registerTool(
     "get-session",
+    "read",
     "Fetch a specific Langfuse session and its associated traces by session ID.",
     {
-      sessionId: z.string().min(1).describe("Langfuse session ID."),
+      project: z.string().optional(),
+      sessionId: z.string().min(1),
     },
     async (args) => {
       try {
-        const session = await langfuse.api.sessionsGet(args.sessionId);
+        const ctx = registry.get(args.project);
+        const session = await ctx.breaker.execute(() =>
+          ctx.client.api.sessionsGet(args.sessionId)
+        );
         return okResult(session);
       } catch (error) {
         return errorResult(`Failed to fetch session '${args.sessionId}'`, error);
@@ -553,41 +774,58 @@ export function createLangfuseMcpServer(
     }
   );
 
-  server.tool(
+  registerTool(
     "get-daily-metrics",
-    "Retrieve aggregated daily cost, token usage, trace counts, and model breakdown via Langfuse's Metrics API.",
+    "read",
+    "Retrieve aggregated daily cost, token usage, trace counts, and model breakdown (tries Metrics API v2 on Langfuse v4 with automatic v1 daily metrics fallback).",
     {
-      fromTimestamp: z
-        .string()
-        .optional()
-        .describe("ISO-8601 start date (defaults to 7 days ago)."),
-      toTimestamp: z
-        .string()
-        .optional()
-        .describe("ISO-8601 end date (defaults to now)."),
-      traceName: z.string().optional().describe("Filter by trace name."),
-      userId: z.string().optional().describe("Filter by user ID."),
-      tags: z.array(z.string()).optional().describe("Filter by trace tags."),
+      project: z.string().optional(),
+      fromTimestamp: z.string().optional(),
+      toTimestamp: z.string().optional(),
+      traceName: z.string().optional(),
+      userId: z.string().optional(),
+      tags: z.array(z.string()).optional(),
       limit: z.number().int().min(1).max(100).default(30),
       page: z.number().int().min(1).default(1),
     },
     async (args) => {
       try {
-        const range = resolveTimeRange(
-          args.fromTimestamp,
-          args.toTimestamp,
-          24 * 7
-        );
-        const res = await langfuse.api.metricsDaily({
+        const ctx = registry.get(args.project);
+        const range = resolveTimeRange(args.fromTimestamp, args.toTimestamp, 24 * 7);
+        const v2Query = JSON.stringify({
+          view: "observations",
+          metrics: [
+            { measure: "count", aggregation: "count" },
+            { measure: "totalCost", aggregation: "sum" },
+            { measure: "totalTokens", aggregation: "sum" },
+          ],
+          dimensions: [{ field: "providedModelName" }],
+          timeDimension: { granularity: "day" },
           fromTimestamp: range.fromTimestamp,
           toTimestamp: range.toTimestamp,
-          traceName: args.traceName,
-          userId: args.userId,
-          tags: args.tags,
-          limit: args.limit,
-          page: args.page,
         });
-        return okResult({ timeRange: range, ...res });
+
+        const result = await registry.fetchV2WithFallback(
+          ctx,
+          `/api/public/v2/metrics?query=${encodeURIComponent(v2Query)}`,
+          () =>
+            ctx.client.api.metricsDaily({
+              fromTimestamp: range.fromTimestamp,
+              toTimestamp: range.toTimestamp,
+              traceName: args.traceName,
+              userId: args.userId,
+              tags: args.tags,
+              limit: args.limit,
+              page: args.page,
+            })
+        );
+
+        return okResult({
+          project: ctx.name,
+          apiVersion: result.apiVersion,
+          timeRange: range,
+          metrics: result.data,
+        });
       } catch (error) {
         return errorResult("Failed to fetch daily metrics", error);
       }
@@ -598,48 +836,36 @@ export function createLangfuseMcpServer(
   // 3. Evaluation & Scoring Automation Tools
   // ---------------------------------------------------------------------------
 
-  server.tool(
+  registerTool(
     "create-score",
+    "write",
     "Attach a NUMERIC, CATEGORICAL, or BOOLEAN evaluation score to a Langfuse trace or observation.",
     {
-      traceId: z.string().min(1).describe("Target trace ID."),
-      name: z.string().min(1).describe("Score name (e.g. 'accuracy', 'hallucination')."),
-      value: z
-        .union([z.number(), z.string()])
-        .describe("Numeric value (for NUMERIC/BOOLEAN) or category label (for CATEGORICAL)."),
-      dataType: z
-        .enum(["NUMERIC", "CATEGORICAL", "BOOLEAN"])
-        .optional()
-        .describe("Score data type."),
-      observationId: z
-        .string()
-        .optional()
-        .describe("Optional observation ID to score a specific LLM or tool call."),
-      configId: z
-        .string()
-        .optional()
-        .describe("Optional Langfuse ScoreConfig ID for schema enforcement."),
-      comment: z
-        .string()
-        .optional()
-        .describe("Evaluation rationale or human annotation note."),
-      id: z
-        .string()
-        .optional()
-        .describe("Optional idempotency key to update an existing score."),
+      project: z.string().optional(),
+      traceId: z.string().min(1),
+      name: z.string().min(1),
+      value: z.union([z.number(), z.string()]),
+      dataType: z.enum(["NUMERIC", "CATEGORICAL", "BOOLEAN"]).optional(),
+      observationId: z.string().optional(),
+      configId: z.string().optional(),
+      comment: z.string().optional(),
+      id: z.string().optional(),
     },
     async (args) => {
       try {
-        const res = await langfuse.api.scoreCreate({
-          id: args.id,
-          traceId: args.traceId,
-          observationId: args.observationId,
-          name: args.name,
-          value: args.value,
-          dataType: args.dataType,
-          configId: args.configId,
-          comment: args.comment,
-        });
+        const ctx = registry.get(args.project);
+        const res = await ctx.breaker.execute(() =>
+          ctx.client.api.scoreCreate({
+            id: args.id,
+            traceId: args.traceId,
+            observationId: args.observationId,
+            name: args.name,
+            value: args.value,
+            dataType: args.dataType,
+            configId: args.configId,
+            comment: args.comment,
+          })
+        );
         return okResult(res);
       } catch (error) {
         return errorResult("Failed to create score", error);
@@ -647,55 +873,58 @@ export function createLangfuseMcpServer(
     }
   );
 
-  server.tool(
+  registerTool(
     "list-scores",
+    "read",
     "List evaluation scores in Langfuse within a bounded time window.",
     {
-      fromTimestamp: z.string().optional().describe("ISO-8601 start timestamp (defaults to 7 days ago)."),
-      toTimestamp: z.string().optional().describe("ISO-8601 end timestamp (defaults to now)."),
-      name: z.string().optional().describe("Filter by score name."),
-      source: z
-        .enum(["API", "EVAL", "ANNOTATION"])
-        .optional()
-        .describe("Filter by score source."),
+      project: z.string().optional(),
+      fromTimestamp: z.string().optional(),
+      toTimestamp: z.string().optional(),
+      name: z.string().optional(),
+      source: z.enum(["API", "EVAL", "ANNOTATION"]).optional(),
       limit: z.number().int().min(1).max(100).default(25),
       page: z.number().int().min(1).default(1),
     },
     async (args) => {
       try {
-        const range = resolveTimeRange(
-          args.fromTimestamp,
-          args.toTimestamp,
-          24 * 7
+        const ctx = registry.get(args.project);
+        const range = resolveTimeRange(args.fromTimestamp, args.toTimestamp, 24 * 7);
+        const res = await ctx.breaker.execute(() =>
+          ctx.client.api.scoreGet({
+            fromTimestamp: range.fromTimestamp,
+            toTimestamp: range.toTimestamp,
+            name: args.name,
+            source: args.source,
+            limit: args.limit,
+            page: args.page,
+          })
         );
-        const res = await langfuse.api.scoreGet({
-          fromTimestamp: range.fromTimestamp,
-          toTimestamp: range.toTimestamp,
-          name: args.name,
-          source: args.source,
-          limit: args.limit,
-          page: args.page,
-        });
-        return okResult({ timeRange: range, ...res });
+        return okResult({ project: ctx.name, timeRange: range, ...res });
       } catch (error) {
         return errorResult("Failed to list scores", error);
       }
     }
   );
 
-  server.tool(
+  registerTool(
     "list-score-configs",
+    "read",
     "List defined ScoreConfig schemas in Langfuse so evaluators enforce consistent score names and bounds.",
     {
+      project: z.string().optional(),
       limit: z.number().int().min(1).max(100).default(50),
       page: z.number().int().min(1).default(1),
     },
     async (args) => {
       try {
-        const res = await langfuse.api.scoreConfigsGet({
-          limit: args.limit,
-          page: args.page,
-        });
+        const ctx = registry.get(args.project);
+        const res = await ctx.breaker.execute(() =>
+          ctx.client.api.scoreConfigsGet({
+            limit: args.limit,
+            page: args.page,
+          })
+        );
         return okResult(res);
       } catch (error) {
         return errorResult("Failed to list score configs", error);
@@ -704,22 +933,27 @@ export function createLangfuseMcpServer(
   );
 
   // ---------------------------------------------------------------------------
-  // 4. Dataset & Regression Testing Automation Tools
+  // 4. Dataset & Experiment Runner Automation Tools
   // ---------------------------------------------------------------------------
 
-  server.tool(
+  registerTool(
     "list-datasets",
+    "read",
     "List evaluation datasets stored in Langfuse.",
     {
+      project: z.string().optional(),
       limit: z.number().int().min(1).max(100).default(25),
       page: z.number().int().min(1).default(1),
     },
     async (args) => {
       try {
-        const res = await langfuse.api.datasetsList({
-          limit: args.limit,
-          page: args.page,
-        });
+        const ctx = registry.get(args.project);
+        const res = await ctx.breaker.execute(() =>
+          ctx.client.api.datasetsList({
+            limit: args.limit,
+            page: args.page,
+          })
+        );
         return okResult(res);
       } catch (error) {
         return errorResult("Failed to list datasets", error);
@@ -727,21 +961,26 @@ export function createLangfuseMcpServer(
     }
   );
 
-  server.tool(
+  registerTool(
     "list-dataset-runs",
+    "read",
     "List experiment runs for a specific Langfuse dataset.",
     {
-      datasetName: z.string().min(1).describe("Dataset name."),
+      project: z.string().optional(),
+      datasetName: z.string().min(1),
       limit: z.number().int().min(1).max(100).default(20),
       page: z.number().int().min(1).default(1),
     },
     async (args) => {
       try {
-        const res = await langfuse.api.datasetsGetRuns({
-          datasetName: args.datasetName,
-          limit: args.limit,
-          page: args.page,
-        });
+        const ctx = registry.get(args.project);
+        const res = await ctx.breaker.execute(() =>
+          ctx.client.api.datasetsGetRuns({
+            datasetName: args.datasetName,
+            limit: args.limit,
+            page: args.page,
+          })
+        );
         return okResult(res);
       } catch (error) {
         return errorResult(
@@ -752,38 +991,37 @@ export function createLangfuseMcpServer(
     }
   );
 
-  server.tool(
+  registerTool(
     "promote-trace-to-dataset",
+    "write",
     "Automation: fetch a production trace by ID and save its input/output directly into a Langfuse dataset as a regression test item linked to sourceTraceId.",
     {
-      traceId: z.string().min(1).describe("Source Langfuse trace ID."),
-      datasetName: z.string().min(1).describe("Target Langfuse dataset name."),
-      expectedOutput: z
-        .unknown()
-        .optional()
-        .describe(
-          "Optional corrected expected output; defaults to the trace's recorded output."
-        ),
-      metadata: z
-        .record(z.unknown())
-        .optional()
-        .describe("Optional metadata to attach to the dataset item."),
+      project: z.string().optional(),
+      traceId: z.string().min(1),
+      datasetName: z.string().min(1),
+      expectedOutput: z.unknown().optional(),
+      metadata: z.record(z.unknown()).optional(),
     },
     async (args) => {
       try {
-        const trace = await langfuse.api.traceGet(args.traceId);
-        const item = await langfuse.api.datasetItemsCreate({
-          datasetName: args.datasetName,
-          input: trace.input,
-          expectedOutput: args.expectedOutput ?? trace.output,
-          sourceTraceId: trace.id,
-          metadata: {
-            promotedBy: SERVER_NAME,
-            traceName: trace.name,
-            traceTags: trace.tags,
-            ...(args.metadata ?? {}),
-          },
-        });
+        const ctx = registry.get(args.project);
+        const trace = await ctx.breaker.execute(() =>
+          ctx.client.api.traceGet(args.traceId)
+        );
+        const item = await ctx.breaker.execute(() =>
+          ctx.client.api.datasetItemsCreate({
+            datasetName: args.datasetName,
+            input: trace.input,
+            expectedOutput: args.expectedOutput ?? trace.output,
+            sourceTraceId: trace.id,
+            metadata: {
+              promotedBy: SERVER_NAME,
+              traceName: trace.name,
+              traceTags: trace.tags,
+              ...(args.metadata ?? {}),
+            },
+          })
+        );
         return okResult({
           message: `Promoted trace '${args.traceId}' into dataset '${args.datasetName}'.`,
           datasetItem: item,
@@ -797,19 +1035,169 @@ export function createLangfuseMcpServer(
     }
   );
 
+  registerTool(
+    "run-dataset-experiment",
+    "write",
+    "Automation: run a Langfuse prompt version against items in a dataset via the Langfuse AI Gateway, linking each generated trace to a named dataset experiment run.",
+    {
+      project: z.string().optional(),
+      datasetName: z.string().min(1).describe("Target Langfuse dataset name."),
+      promptName: z.string().min(1).describe("Langfuse prompt name to evaluate."),
+      promptLabel: z.string().optional().describe("Prompt label (e.g. 'staging' or 'production')."),
+      model: z
+        .string()
+        .min(1)
+        .describe("AI Gateway model ID (e.g. 'openai:gpt-4o-mini' or 'route:default')."),
+      runName: z
+        .string()
+        .min(1)
+        .describe("Unique name for this experiment run (e.g. 'prompt-v4-eval-2026-12-10')."),
+      maxItems: z
+        .number()
+        .int()
+        .min(1)
+        .max(25)
+        .default(5)
+        .describe("Maximum dataset items to evaluate in one call (1-25, default 5)."),
+    },
+    async (args) => {
+      if (!config.aiGatewayPublicUrl || !config.aiGatewayKey) {
+        return errorResult(
+          "AI Gateway credentials required for run-dataset-experiment",
+          "Set LANGFUSE_AI_GATEWAY_PUBLIC_URL and LANGFUSE_GATEWAY_KEY."
+        );
+      }
+
+      try {
+        const ctx = registry.get(args.project);
+        const [itemsRes, prompt] = await Promise.all([
+          ctx.breaker.execute(() =>
+            ctx.client.api.datasetItemsList({
+              datasetName: args.datasetName,
+              limit: args.maxItems,
+              page: 1,
+            })
+          ),
+          ctx.breaker.execute(() =>
+            ctx.client.getPrompt(args.promptName, undefined, {
+              label: args.promptLabel ?? config.defaultPromptLabel,
+              cacheTtlSeconds: config.promptCacheTtlSeconds,
+            })
+          ) as Promise<ChatPromptClient | TextPromptClient>,
+        ]);
+
+        const results = await mapWithConcurrency(
+          itemsRes.data,
+          Math.min(config.maxConcurrency, 3),
+          async (item) => {
+            const startedAt = Date.now();
+            const vars: Record<string, string> = {};
+            if (item.input && typeof item.input === "object" && !Array.isArray(item.input)) {
+              for (const [k, v] of Object.entries(item.input as Record<string, unknown>)) {
+                vars[k] = typeof v === "string" ? v : JSON.stringify(v);
+              }
+            } else if (item.input !== undefined) {
+              vars.input = String(item.input);
+            }
+
+            const messages =
+              prompt.type === "chat"
+                ? (prompt as ChatPromptClient).compile(vars)
+                : [{ role: "user", content: (prompt as TextPromptClient).compile(vars) }];
+
+            const gwRes = await fetch(
+              `${config.aiGatewayPublicUrl}/openai/v1/chat/completions`,
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${config.aiGatewayKey}`,
+                },
+                body: JSON.stringify({
+                  model: args.model,
+                  messages,
+                }),
+              }
+            );
+
+            const latencyMs = Date.now() - startedAt;
+            if (!gwRes.ok) {
+              return {
+                datasetItemId: item.id,
+                status: "error",
+                latencyMs,
+                error: `HTTP ${gwRes.status}: ${await gwRes.text()}`,
+              };
+            }
+
+            const completion = (await gwRes.json()) as {
+              choices?: Array<{ message?: { content?: string } }>;
+            };
+            const output = completion.choices?.[0]?.message?.content ?? "";
+
+            const trace = ctx.client.trace({
+              name: `experiment:${args.runName}`,
+              input: item.input,
+              output,
+              metadata: {
+                datasetName: args.datasetName,
+                datasetItemId: item.id,
+                promptName: prompt.name,
+                promptVersion: prompt.version,
+                model: args.model,
+              },
+            });
+            await ctx.client.flushAsync();
+
+            await ctx.breaker.execute(() =>
+              ctx.client.api.datasetRunItemsCreate({
+                runName: args.runName,
+                datasetItemId: item.id,
+                traceId: trace.id,
+                metadata: {
+                  promptName: prompt.name,
+                  promptVersion: prompt.version,
+                  model: args.model,
+                },
+              })
+            );
+
+            return {
+              datasetItemId: item.id,
+              traceId: trace.id,
+              status: "ok",
+              latencyMs,
+              outputPreview: output.slice(0, 240),
+            };
+          }
+        );
+
+        return okResult({
+          project: ctx.name,
+          datasetName: args.datasetName,
+          runName: args.runName,
+          promptName: prompt.name,
+          promptVersion: prompt.version,
+          model: args.model,
+          evaluatedItems: results.length,
+          results,
+        });
+      } catch (error) {
+        return errorResult("Failed to run dataset experiment", error);
+      }
+    }
+  );
+
   // ---------------------------------------------------------------------------
   // 5. Self-Hosted AI Gateway & Automated Health Audit Tools
   // ---------------------------------------------------------------------------
 
-  server.tool(
+  registerTool(
     "check-ai-gateway",
-    "Verify a self-hosted Langfuse AI Gateway endpoint (LANGFUSE_AI_GATEWAY_PUBLIC_URL), check TLS/public-host hygiene, and list models available to the configured gateway key.",
+    "read",
+    "Verify a self-hosted Langfuse AI Gateway endpoint (LANGFUSE_AI_GATEWAY_PUBLIC_URL), check TLS/public-host hygiene, and list available models.",
     {
-      gatewayUrl: z
-        .string()
-        .url()
-        .optional()
-        .describe("Override LANGFUSE_AI_GATEWAY_PUBLIC_URL for this check."),
+      gatewayUrl: z.string().url().optional(),
     },
     async (args) => {
       const targetUrl = (args.gatewayUrl ?? config.aiGatewayPublicUrl)?.replace(
@@ -874,45 +1262,40 @@ export function createLangfuseMcpServer(
     }
   );
 
-  server.tool(
+  registerTool(
     "audit-langfuse-health",
-    "Audit the deployed Langfuse instance against Langfuse manual best practices: checks API health, error observations, prompt label hygiene, AI Gateway URL readiness, and evaluation score coverage.",
+    "read",
+    "Audit the deployed Langfuse instance against Langfuse manual best practices: checks API health, error observations, prompt label hygiene, AI Gateway readiness, and evaluation score coverage.",
     {
-      lookbackHours: z
-        .number()
-        .int()
-        .min(1)
-        .max(168)
-        .default(24)
-        .describe("Hours of telemetry to inspect (1-168, default 24)."),
+      project: z.string().optional(),
+      lookbackHours: z.number().int().min(1).max(168).default(24),
     },
     async (args) => {
       try {
+        const ctx = registry.get(args.project);
         const range = resolveTimeRange(undefined, undefined, args.lookbackHours);
 
         const [health, projects, promptsRes, tracesRes, obsRes, scoreConfigsRes] =
           await Promise.all([
-            langfuse.api.healthHealth().catch((e) => ({ status: "ERROR", error: String(e) })),
-            langfuse.api.projectsGet().catch(() => ({ data: [] })),
-            langfuse.api.promptsList({ limit: 50, page: 1 }).catch(() => ({ data: [], meta: { totalItems: 0 } })),
-            langfuse.api.traceList({
+            ctx.client.api.healthHealth().catch((e) => ({ status: "ERROR", error: String(e) })),
+            ctx.client.api.projectsGet().catch(() => ({ data: [] })),
+            ctx.client.api.promptsList({ limit: 50, page: 1 }).catch(() => ({ data: [], meta: { totalItems: 0 } })),
+            ctx.client.api.traceList({
               fromTimestamp: range.fromTimestamp,
               toTimestamp: range.toTimestamp,
               limit: 25,
               page: 1,
             }).catch(() => ({ data: [] })),
-            langfuse.api.observationsGetMany({
+            ctx.client.api.observationsGetMany({
               fromStartTime: range.fromTimestamp,
               toStartTime: range.toTimestamp,
               limit: 100,
               page: 1,
             }).catch(() => ({ data: [] })),
-            langfuse.api.scoreConfigsGet({ limit: 50, page: 1 }).catch(() => ({ data: [] })),
+            ctx.client.api.scoreConfigsGet({ limit: 50, page: 1 }).catch(() => ({ data: [] })),
           ]);
 
-        const errorObservations = obsRes.data.filter(
-          (o) => o.level === "ERROR"
-        );
+        const errorObservations = obsRes.data.filter((o) => o.level === "ERROR");
         const promptsWithoutProd = promptsRes.data
           .filter((p) => !p.labels.includes("production"))
           .map((p) => p.name);
@@ -951,7 +1334,7 @@ export function createLangfuseMcpServer(
         }
         if (!config.aiGatewayPublicUrl) {
           recommendations.push(
-            "LANGFUSE_AI_GATEWAY_PUBLIC_URL is not configured on this MCP server. Set it to your self-hosted AI Gateway HTTPS origin to enable check-ai-gateway diagnostics."
+            "LANGFUSE_AI_GATEWAY_PUBLIC_URL is not configured on this MCP server. Set it to your self-hosted AI Gateway HTTPS origin to enable check-ai-gateway diagnostics and dataset experiments."
           );
         } else if (config.aiGatewayPublicUrl.includes("localhost")) {
           recommendations.push(
@@ -965,8 +1348,11 @@ export function createLangfuseMcpServer(
         }
 
         return okResult({
-          baseUrl: config.langfuseBaseUrl,
+          project: ctx.name,
+          baseUrl: ctx.profile.baseUrl,
           aiGatewayPublicUrl: config.aiGatewayPublicUrl ?? null,
+          circuitState: ctx.breaker.getState(),
+          readOnlyMode: config.readOnly,
           lookbackHours: args.lookbackHours,
           health,
           projects: projects.data,
