@@ -27,6 +27,7 @@ import {
   summarizeTraces,
   traceFilters,
   type ObservationRow,
+  datasetItemFromTrace,
 } from "../src/v4-read.js";
 
 // ---------------------------------------------------------------------------
@@ -560,5 +561,45 @@ describe("error rendering for SDK-thrown Responses", () => {
   it("describeError reads the Response body asynchronously", async () => {
     const msg = await describeError(new Response("{\"message\":\"nope\"}", { status: 401 }));
     assert.match(msg, /^HTTP 401.*nope/);
+  });
+});
+
+describe("datasetItemFromTrace", () => {
+  it("uses the root input when present", () => {
+    const r = datasetItemFromTrace({ input: { q: 1 }, output: "a", observations: [] });
+    assert.equal(r.inputSource, "root");
+    assert.deepEqual(r.input, { q: 1 });
+    assert.equal(r.expectedOutput, "a");
+  });
+
+  it("falls back to the first GENERATION input when the root span has none", () => {
+    const r = datasetItemFromTrace({
+      input: null,
+      observations: [
+        { type: "SPAN", name: "RunWorkflow:X", input: null },
+        { type: "SPAN", name: "tool", input: "tool-in" },
+        { type: "GENERATION", name: "litellm_request", input: [{ role: "user", content: "hi" }], output: "ok" },
+      ],
+    });
+    assert.equal(r.inputSource, "observation");
+    assert.deepEqual(r.input, [{ role: "user", content: "hi" }]);
+    assert.equal(r.expectedOutput, "ok");
+  });
+
+  it("builds a structured failure case when no observation has input", () => {
+    const r = datasetItemFromTrace({
+      name: "RunWorkflow:SIOSLeaderTaskV2",
+      input: null,
+      observations: [
+        { type: "SPAN", name: "RunWorkflow:SIOSLeaderTaskV2", input: null },
+        { type: "GENERATION", name: "litellm_request", level: "ERROR", statusMessage: "all models failed" },
+      ],
+    });
+    assert.equal(r.inputSource, "structured-case");
+    const input = r.input as { errorCount: number; steps: string[]; errors: { statusMessage: string }[] };
+    assert.equal(input.errorCount, 1);
+    assert.deepEqual(input.steps, ["RunWorkflow:SIOSLeaderTaskV2", "litellm_request"]);
+    assert.equal(input.errors[0].statusMessage, "all models failed");
+    assert.notEqual(r.input, undefined);
   });
 });
