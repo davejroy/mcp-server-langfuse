@@ -1,0 +1,20 @@
+# Add one of the blocks below to ~/.codex/config.toml (global)
+# or .codex/config.toml (project-scoped).
+
+# Option A: Local stdio transport
+[mcp_servers.langfuse]
+command = "node"
+args = ["/ABSOLUTE/PATH/TO/mcp-server-langfuse/build/src/index.js"]
+
+[mcp_servers.langfuse.env]
+LANGFUSE_PUBLIC_KEY = "pk-lf-..."
+LANGFUSE_SECRET_KEY = "sk-lf-..."
+LANGFUSE_BASEURL = "https://langfuse.yourdomain.com"
+LANGFUSE_AI_GATEWAY_PUBLIC_URL = "https://gateway.yourdomain.com"
+LANGFUSE_DEFAULT_LABEL = "production"
+MCP_TRANSPORT = "stdio"
+
+# Option B: Remote Streamable HTTP transport (Self-hosted Docker / VPS deployment)
+# [mcp_servers.langfuse]
+# url = "https://mcp-langfuse.yourdomain.com/mcp"
+# bearer_token_env_var = "MCP_AUTH_TOKEN"

@@ -1,22 +1,32 @@
 {
   "name": "mcp-server-langfuse",
-  "version": "0.0.1",
-  "description": "A MCP Server for Langfuse Prompt Management",
-  "main": "index.js",
+  "version": "2.2.0",
+  "description": "Model Context Protocol (MCP) server for Langfuse prompt management, observability, evaluation, AI Gateway checks, and dataset automation across Claude, Claude Code, Codex, and ChatGPT.",
+  "main": "build/src/index.js",
   "type": "module",
   "bin": {
-    "mcp-server-langfuse": "./build/index.js"
+    "mcp-server-langfuse": "./build/src/index.js"
+  },
+  "engines": {
+    "node": ">=18.18.0"
   },
   "scripts": {
-    "build": "tsc && node -e \"require('fs').chmodSync('build/index.js', '755')\""
+    "build": "tsc && node -e \"require('fs').chmodSync('build/src/index.js', '755')\"",
+    "typecheck": "tsc --noEmit",
+    "start": "node ./build/src/index.js",
+    "start:http": "MCP_TRANSPORT=http node ./build/src/index.js",
+    "test": "npm run build && node --test build/test/*.test.js"
   },
   "files": [
-    "build"
+    "build",
+    "configs",
+    "README.md",
+    "CONTRIBUTING.md"
   ],
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.5.0",
-    "langfuse": "^3.35.2",
-    "zod": "^3.24.2"
+    "@modelcontextprotocol/sdk": "1.11.4",
+    "langfuse": "3.35.2",
+    "zod": "3.24.2"
   },
   "devDependencies": {
     "@types/node": "^22.13.4",
@@ -24,14 +34,23 @@
   },
   "repository": {
     "type": "git",
-    "url": "hu"
+    "url": "https://github.com/langfuse/mcp-server-langfuse.git"
   },
   "keywords": [
     "langfuse",
     "model-context-protocol",
-    "prompt",
-    "management"
+    "mcp",
+    "observability",
+    "prompt-management",
+    "ai-gateway",
+    "claude",
+    "codex",
+    "chatgpt"
   ],
   "author": "marcklingen",
-  "license": "MIT"
+  "license": "MIT",
+  "overrides": {
+    "zod": "3.24.2",
+    "zod-to-json-schema": "3.24.5"
+  }
 }
