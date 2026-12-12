@@ -375,6 +375,46 @@ export function buildTraceFromObservations(traceId: string, rows: ObservationRow
   };
 }
 
+/**
+ * Input/expected output for a dataset item built from a trace. Langfuse rejects dataset items without
+ * an input, and on v4 the root span is often a Temporal `RunWorkflow:*` span with no IO. Falls back to the
+ * earliest observation that has an input (GENERATION first), then to a structured failure case.
+ */
+export function datasetItemFromTrace(trace: ReturnType<typeof buildTraceFromObservations> | Record<string, unknown>): {
+  input: unknown;
+  expectedOutput: unknown;
+  inputSource: "root" | "observation" | "structured-case";
+} {
+  const t = trace as Record<string, unknown>;
+  const obs = (Array.isArray(t.observations) ? t.observations : []) as Record<string, unknown>[];
+  const has = (v: unknown) => v !== null && v !== undefined && v !== "";
+  if (has(t.input)) return { input: t.input, expectedOutput: has(t.output) ? t.output : undefined, inputSource: "root" };
+  const withInput = [
+    ...obs.filter((o) => o.type === "GENERATION" && has(o.input)),
+    ...obs.filter((o) => o.type !== "GENERATION" && has(o.input)),
+  ];
+  if (withInput.length > 0) {
+    const first = withInput[0];
+    return { input: first.input, expectedOutput: has(first.output) ? first.output : undefined, inputSource: "observation" };
+  }
+  const errors = obs.filter((o) => o.level === "ERROR");
+  return {
+    input: {
+      traceName: t.name ?? null,
+      observationCount: obs.length,
+      errorCount: errors.length,
+      steps: [...new Set(obs.map((o) => String(o.name ?? "")))].filter(Boolean).slice(0, 25),
+      errors: errors.slice(0, 10).map((o) => ({
+        name: o.name ?? null,
+        type: o.type ?? null,
+        statusMessage: String(o.statusMessage ?? "").slice(0, 300),
+      })),
+    },
+    expectedOutput: undefined,
+    inputSource: "structured-case",
+  };
+}
+
 export interface SessionSummary {
   id: string;
   traceCount: number;

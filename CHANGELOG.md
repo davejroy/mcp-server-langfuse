@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Guided installer and smoke test (`scripts/install.sh`, `scripts/smoke-test.sh`):** interactive Docker setup with hidden key entry, internal CA trust, generated 256-bit `MCP_AUTH_TOKEN`, and five startup checks.
 - **Fail-closed Streamable HTTP startup:** the server refuses a non-loopback bind with no `MCP_AUTH_TOKEN` and no `MCP_OAUTH_ISSUER`. Override only with `MCP_ALLOW_UNAUTHENTICATED_HTTP=true`.
 - **DNS-rebinding protection:** Host/Origin allowlists (`MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS`) with safe defaults for loopback binds and `MCP_PUBLIC_URL`; mismatches return `403`.
+- **Dataset promotion fallback and OTel experiments (`src/experiments.ts`, `src/v4-read.ts`):** `promote-trace-to-dataset` uses the first observation with input when the root span has none; `run-dataset-experiment` records results on Langfuse v4 as OTLP spans with `langfuse.experiment.*` attributes, with the legacy path kept under `LANGFUSE_API_VERSION=v1`. Numeric tool arguments accept numbers sent as strings (`z.coerce.number()`).
 - `SECURITY.md`, `.github/dependabot.yml`, `docs/CNSA-2.0-HARDENING.md`.
 
 ### Changed
