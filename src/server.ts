@@ -183,7 +183,7 @@ export function createLangfuseMcpServer(
             .max(512)
             .optional()
             .describe(
-              "Single-use HITL approval token from request-write-approval (action = this tool name, target as documented). Required when MCP_REQUIRE_WRITE_APPROVAL=true."
+              "Single-use HITL approval token minted out-of-band by a human operator with build/src/approve.js (action = this tool name, target as documented). Required when MCP_REQUIRE_WRITE_APPROVAL=true."
             ),
         }
       : schema;
