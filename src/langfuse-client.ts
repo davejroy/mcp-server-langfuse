@@ -72,11 +72,14 @@ export function isResponseLike(
  * response-size cap. The SDK keeps `customFetch` as an instance field.
  */
 export function hardenSdkClient(client: Langfuse): void {
+  const bounded = ((input: string | URL | Request, init?: RequestInit) =>
+    boundedFetch(input, init)) as typeof fetch;
   const api = client.api as unknown as { customFetch?: typeof fetch };
   if (api && typeof api === "object") {
-    api.customFetch = ((input: string | URL | Request, init?: RequestInit) =>
-      boundedFetch(input, init)) as typeof fetch;
+    api.customFetch = bounded;
   }
+  // The SDK core (getPrompt, ingestion flush) calls `this.fetch(url, opts)`.
+  (client as unknown as { fetch: typeof fetch }).fetch = bounded;
 }
 
 export interface ProjectContext {

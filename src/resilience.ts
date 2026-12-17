@@ -143,6 +143,7 @@ export function isUpstreamFailure(error: unknown): boolean {
  * Lightweight circuit breaker around upstream Langfuse API requests.
  */
 export class CircuitBreaker {
+  private probeInFlight = false;
   private state: CircuitState = "CLOSED";
   private consecutiveFailures = 0;
   private openedAtMs = 0;
@@ -174,6 +175,14 @@ export class CircuitBreaker {
         `Langfuse circuit breaker is OPEN after ${this.failureThreshold} consecutive failures. Retry in ~${waitSec}s.`
       );
     }
+    // HALF_OPEN admits exactly one probe; concurrent callers fail fast.
+    const isProbe = current === "HALF_OPEN";
+    if (isProbe) {
+      if (this.probeInFlight) {
+        throw new Error("Langfuse circuit breaker is HALF_OPEN and a probe is in flight; retry shortly.");
+      }
+      this.probeInFlight = true;
+    }
 
     try {
       const result = await operation();
@@ -196,6 +205,8 @@ export class CircuitBreaker {
         this.openedAtMs = Date.now();
       }
       throw error;
+    } finally {
+      if (isProbe) this.probeInFlight = false;
     }
   }
 }

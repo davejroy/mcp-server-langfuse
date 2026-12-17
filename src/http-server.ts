@@ -14,7 +14,7 @@
  * bound to the principal that created it.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -31,8 +31,22 @@ import type { LangfuseProjectRegistry } from "./langfuse-client.js";
 import { TokenBucketRateLimiter } from "./resilience.js";
 import { SessionManager } from "./sessions.js";
 
-/** Max JSON-RPC messages in one batch (matches SDK MAX_BATCH_SIZE). */
-export const MAX_BATCH_SIZE = 100;
+/**
+ * Max JSON-RPC messages in one batch. Batching was removed from the MCP spec
+ * in 2025-06-18; a small cap keeps older clients working while each message
+ * is also charged against the caller's rate-limit bucket.
+ */
+export const MAX_BATCH_SIZE = 20;
+
+/**
+ * True for exactly `application/json` (parameters such as charset allowed).
+ * Rejects CORS-safelisted tricks like `text/plain; charset=application/json`.
+ */
+export function isJsonContentType(header: string | undefined): boolean {
+  if (!header) return false;
+  const type = header.split(";")[0]?.trim().toLowerCase();
+  return type === "application/json";
+}
 
 export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "X-Content-Type-Options": "nosniff",
@@ -163,7 +177,7 @@ export async function readJsonBody(
     throw new HttpError(400, "Parse error: invalid JSON.", -32700);
   }
   try {
-    assertSafeJsonValue(parsed, { maxDepth: 64, maxKeys: 50_000, maxArrayLength: 50_000 });
+    assertSafeJsonValue(parsed, { maxDepth: 32, maxKeys: 10_000, maxArrayLength: 5_000 });
   } catch (err) {
     throw new HttpError(400, err instanceof UnsafeInputError ? err.message : "Invalid input.");
   }
@@ -207,6 +221,7 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
     publicUrl: config.publicUrl,
     httpPath: config.httpPath,
     trustProxyJwt: config.trustProxyJwt,
+    trustProxy: config.trustProxy,
   };
   const hsts = config.publicUrl?.startsWith("https://")
     ? { "Strict-Transport-Security": "max-age=31536000; includeSubDomains" }
@@ -215,11 +230,32 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
   let inflight = 0;
   let draining = false;
 
+  /** Reads the body and charges extra batch messages to the rate limiter. */
+  async function readAndCharge(req: http.IncomingMessage, clientKey: string): Promise<unknown> {
+    const body = await readJsonBody(req, config.httpMaxBodyBytes);
+    if (Array.isArray(body)) {
+      for (let i = 1; i < body.length; i++) {
+        const d = rateLimiter.consume(clientKey);
+        if (!d.allowed) {
+          throw new HttpError(429, "Too Many Requests (batch exceeds remaining rate limit).");
+        }
+      }
+    }
+    return body;
+  }
+
   async function handleMcp(
     req: http.IncomingMessage,
     res: http.ServerResponse,
     clientKey: string
   ): Promise<void> {
+    // Expose a hashed principal to tool handlers (audit actor). The SDK
+    // forwards `req.auth` as `extra.authInfo`; the real token is never put here.
+    (req as http.IncomingMessage & { auth?: unknown }).auth = {
+      token: "",
+      clientId: createHash("sha512").update(clientKey).digest("hex").slice(0, 32),
+      scopes: [],
+    };
     const method = req.method ?? "";
     const sessionHeader = req.headers["mcp-session-id"];
     const sessionId = typeof sessionHeader === "string" ? sessionHeader : undefined;
@@ -233,7 +269,7 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
         });
         return;
       }
-      const body = await readJsonBody(req, config.httpMaxBodyBytes);
+      const body = await readAndCharge(req, clientKey);
       const mcpServer = deps.createMcpServer();
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
@@ -259,7 +295,7 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
         sendJson(res, 404, rpcError(404, -32001, "Session not found."));
         return;
       }
-      const body = method === "POST" ? await readJsonBody(req, config.httpMaxBodyBytes) : undefined;
+      const body = method === "POST" ? await readAndCharge(req, clientKey) : undefined;
       await entry.transport.handleRequest(req, res, body);
       return;
     }
@@ -268,7 +304,7 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
       sendJson(res, 400, rpcError(400, -32000, "Mcp-Session-Id header required."));
       return;
     }
-    const body = await readJsonBody(req, config.httpMaxBodyBytes);
+    const body = await readAndCharge(req, clientKey);
     const isInit = Array.isArray(body) ? body.some(isInitializeRequest) : isInitializeRequest(body);
     if (!isInit) {
       sendJson(res, 400, rpcError(400, -32000, "No valid session: send initialize first."));
@@ -358,16 +394,16 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
 
     if (pathname === "/ready" && (req.method === "GET" || req.method === "HEAD")) {
       // Readiness: not draining and at least one upstream circuit not OPEN.
+      // Unauthenticated, so it reports only counts (no project names / URLs).
       const profiles = registry.listProfiles();
-      const allOpen = profiles.length > 0 && profiles.every((p) => p.circuitState === "OPEN");
+      const open = profiles.filter((p) => p.circuitState === "OPEN").length;
+      const allOpen = profiles.length > 0 && open === profiles.length;
       const saturated = inflight >= config.httpMaxInflight;
       const ready = !allOpen && !saturated;
       sendJson(res, ready ? 200 : 503, {
         status: ready ? "ready" : "not-ready",
-        circuits: profiles.map((p) => ({ project: p.name, state: p.circuitState })),
-        inflight,
-        maxInflight: config.httpMaxInflight,
-        sessions: sessions.size,
+        upstream: { projects: profiles.length, circuitsOpen: open },
+        saturated,
       });
       return;
     }
@@ -394,6 +430,12 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
 
     const auth = await verifyHttpAuth(req, authConfig);
     if (!auth.authorized) {
+      // Failed attempts are rate-limited too (slows token guessing).
+      const d = rateLimiter.consume(`unauth:${auth.clientKey}`);
+      if (!d.allowed) {
+        sendJson(res, 429, { error: "Too Many Requests" }, { "Retry-After": String(d.retryAfterSeconds) });
+        return;
+      }
       sendJson(res, 401, { error: "Unauthorized" }, {
         "WWW-Authenticate": buildWwwAuthenticateHeader(authConfig),
       });
@@ -412,12 +454,9 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
       return;
     }
 
-    if (req.method === "POST" && req.headers["content-type"] !== undefined) {
-      const ct = String(req.headers["content-type"]).toLowerCase();
-      if (!ct.startsWith("application/json")) {
-        sendJson(res, 415, rpcError(415, -32000, "Content-Type must be application/json."));
-        return;
-      }
+    if (req.method === "POST" && !isJsonContentType(req.headers["content-type"])) {
+      sendJson(res, 415, rpcError(415, -32000, "Content-Type must be application/json."));
+      return;
     }
 
     const counted = req.method === "POST";
@@ -461,6 +500,8 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
   server.requestTimeout = config.httpRequestTimeoutMs;
   server.keepAliveTimeout = config.httpKeepAliveTimeoutMs;
   server.maxHeadersCount = 100;
+  // Hard cap on open sockets (idle keep-alive + SSE + in-flight).
+  server.maxConnections = Math.max(64, config.httpMaxInflight * 4);
   server.on("clientError", (_err, socket) => {
     if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
     else socket.destroy();

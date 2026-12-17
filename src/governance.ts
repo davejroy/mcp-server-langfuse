@@ -42,64 +42,101 @@ export interface ApprovalRecord {
  * Issues and verifies short-lived HMAC-SHA-512 approval tokens for high-risk
  * MCP write operations (e.g., promoting prompts to 'production').
  *
- * Tokens are in-memory, single-use and short-lived, so moving from
- * HMAC-SHA-384 to HMAC-SHA-512 needs no migration path.
+ * Tokens are self-contained and stateless so they can be minted
+ * OUT-OF-BAND by a human (`node build/src/approve.js`, sharing only
+ * MCP_APPROVAL_SECRET) and verified by the server:
+ *
+ *   v1.<base64url(JSON{a: action, t: target, e: expiresAtMs, n: nonce})>.<base64url(HMAC-SHA-512)>
+ *
+ * Verification is constant-time; each nonce is single-use (a bounded,
+ * expiry-pruned replay set). No MCP tool can mint tokens, so the model
+ * cannot approve its own writes.
  */
 export class HitlApprovalManager {
   private readonly signingKey: Buffer;
-  private readonly pending = new Map<string, ApprovalRecord>();
-  /** Hard cap on outstanding tokens so issuing cannot grow memory unbounded. */
-  static readonly MAX_PENDING = 1000;
+  /** nonce -> expiresAtMs of consumed tokens (replay protection). */
+  private readonly consumed = new Map<string, number>();
+  /** Hard cap on the replay set; oldest entries are evicted first. */
+  static readonly MAX_CONSUMED = 10_000;
+  static readonly MAX_TTL_SECONDS = 3600;
+  static readonly MAX_FIELD_CHARS = 1024;
 
   constructor(secretSeed?: string) {
-    // Derive a 512-bit signing key using SHA-512 (house standard)
+    // Derive a 512-bit signing key using SHA-512 (house standard). Without a
+    // configured secret, a random per-process key means no token verifies.
     const raw = secretSeed ?? crypto.randomBytes(64).toString("hex");
-    this.signingKey = crypto.createHash("sha512").update(raw, "utf8").digest();
+    this.signingKey = crypto.createHash("sha512").update(`hitl-approval-v1|${raw}`, "utf8").digest();
+  }
+
+  private mac(body: string): string {
+    return crypto.createHmac("sha512", this.signingKey).update(body, "utf8").digest("base64url");
   }
 
   issue(action: string, target: string, ttlSeconds = 300): {
     approvalToken: string;
     expiresAt: string;
   } {
-    this.prune();
-    if (this.pending.size >= HitlApprovalManager.MAX_PENDING) {
-      // Drop the oldest outstanding token (Map preserves insertion order).
-      const oldest = this.pending.keys().next().value;
-      if (oldest !== undefined) this.pending.delete(oldest);
+    if (action.length > HitlApprovalManager.MAX_FIELD_CHARS || target.length > HitlApprovalManager.MAX_FIELD_CHARS) {
+      throw new Error("action/target too long");
     }
-    const expiresAtMs = Date.now() + ttlSeconds * 1000;
-    const nonce = crypto.randomBytes(32).toString("hex");
-    const payload = `${action}|${target}|${expiresAtMs}|${nonce}`;
-    const mac = crypto
-      .createHmac("sha512", this.signingKey)
-      .update(payload, "utf8")
-      .digest("base64url");
-    const token = `${nonce}.${mac}`;
-    this.pending.set(token, { action, target, expiresAtMs });
+    const ttl = Math.min(Math.max(1, ttlSeconds), HitlApprovalManager.MAX_TTL_SECONDS);
+    const expiresAtMs = Date.now() + ttl * 1000;
+    const nonce = crypto.randomBytes(32).toString("base64url");
+    const body = Buffer.from(
+      JSON.stringify({ a: action, t: target, e: expiresAtMs, n: nonce }),
+      "utf8"
+    ).toString("base64url");
     return {
-      approvalToken: token,
+      approvalToken: `v1.${body}.${this.mac(body)}`,
       expiresAt: new Date(expiresAtMs).toISOString(),
     };
   }
 
-  /** Number of outstanding (unconsumed) tokens. */
-  get pendingCount(): number {
-    return this.pending.size;
+  /** Number of nonces in the replay set. */
+  get consumedCount(): number {
+    return this.consumed.size;
   }
 
-  /** Removes expired tokens. */
+  /** Removes expired nonces from the replay set. */
   prune(nowMs = Date.now()): void {
-    for (const [token, rec] of this.pending) {
-      if (nowMs > rec.expiresAtMs) this.pending.delete(token);
+    for (const [nonce, exp] of this.consumed) {
+      if (nowMs > exp) this.consumed.delete(nonce);
     }
   }
 
+  /**
+   * Verifies MAC, expiry, action and target, then burns the nonce. Returns
+   * false on any mismatch (never throws on attacker input).
+   */
   consume(token: string, expectedAction: string, expectedTarget: string): boolean {
-    const rec = this.pending.get(token);
-    if (!rec) return false;
-    this.pending.delete(token); // Single-use nonce
-    if (Date.now() > rec.expiresAtMs) return false;
-    return rec.action === expectedAction && rec.target === expectedTarget;
+    if (typeof token !== "string" || token.length > 4096) return false;
+    const parts = token.split(".");
+    if (parts.length !== 3 || parts[0] !== "v1") return false;
+    const [, body, mac] = parts;
+    const expected = Buffer.from(this.mac(body), "utf8");
+    const given = Buffer.from(mac, "utf8");
+    if (expected.length !== given.length) {
+      crypto.timingSafeEqual(expected, expected);
+      return false;
+    }
+    if (!crypto.timingSafeEqual(expected, given)) return false;
+    let claims: { a?: unknown; t?: unknown; e?: unknown; n?: unknown };
+    try {
+      claims = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    } catch {
+      return false;
+    }
+    const now = Date.now();
+    if (typeof claims.e !== "number" || now > claims.e) return false;
+    if (typeof claims.n !== "string" || this.consumed.has(claims.n)) return false;
+    if (claims.a !== expectedAction || claims.t !== expectedTarget) return false;
+    this.prune(now);
+    if (this.consumed.size >= HitlApprovalManager.MAX_CONSUMED) {
+      const oldest = this.consumed.keys().next().value;
+      if (oldest !== undefined) this.consumed.delete(oldest);
+    }
+    this.consumed.set(claims.n, claims.e);
+    return true;
   }
 }
 
@@ -150,8 +187,12 @@ export interface AuditEntry {
   argsHash: string;
   outcome: "ok" | "error";
   durationMs: number;
+  /** Hashed principal (HTTP client key / JWT sub) or transport name. v3+. */
+  actor?: string;
   prevHash: string;
   entryHash: string;
+  /** HMAC-SHA-512(MCP_AUDIT_HMAC_KEY, entryHash) when a key is configured. */
+  mac?: string;
 }
 
 /** Marker entry recording the one-way SHA-384 -> SHA-512 transition. */
@@ -170,8 +211,16 @@ function legacyCanonical(e: LegacyAuditEntry): string {
   return `${e.timestamp}|${e.tool}|${e.project}|${e.transport}|${e.argsHashSha384}|${e.outcome}|${e.durationMs}|${e.prevHash}`;
 }
 
-function entryCanonical(e: Omit<AuditEntry, "entryHash">): string {
-  return `v2|${e.alg}|${e.timestamp}|${e.tool}|${e.project}|${e.transport}|${e.argsHash}|${e.outcome}|${e.durationMs}|${e.prevHash}`;
+function entryCanonical(e: Omit<AuditEntry, "entryHash" | "mac">): string {
+  const v2 = `${e.alg}|${e.timestamp}|${e.tool}|${e.project}|${e.transport}|${e.argsHash}|${e.outcome}|${e.durationMs}|${e.prevHash}`;
+  // v3 binds the actor into the hash; entries without an actor keep the v2
+  // canonical form so existing chains verify unchanged.
+  return e.actor === undefined ? `v2|${v2}` : `v3|${v2}|${e.actor}`;
+}
+
+/** HMAC-SHA-512 over an entry hash (keyed chain, MCP_AUDIT_HMAC_KEY). */
+export function auditMac(key: string, entryHash: string): string {
+  return crypto.createHmac("sha512", key).update(entryHash, "utf8").digest("hex");
 }
 
 function transitionCanonical(e: Omit<AuditTransitionEntry, "entryHash">): string {
@@ -204,7 +253,10 @@ export interface AuditChainVerification {
  * by a SHA-512 segment (joined by an explicit "alg-transition" entry), and
  * rejects any downgrade from SHA-512 back to SHA-384.
  */
-export function verifyAuditChain(entries: unknown[]): AuditChainVerification {
+export function verifyAuditChain(
+  entries: unknown[],
+  opts: { hmacKey?: string } = {}
+): AuditChainVerification {
   const res: AuditChainVerification = {
     valid: true,
     entries: entries.length,
@@ -270,6 +322,13 @@ export function verifyAuditChain(entries: unknown[]): AuditChainVerification {
       if (sha512Hex(entryCanonical(e as unknown as AuditEntry)) !== e.entryHash) {
         return fail(i, "entryHash mismatch (sha512 entry tampered)");
       }
+      if (opts.hmacKey) {
+        const want = Buffer.from(auditMac(opts.hmacKey, e.entryHash), "utf8");
+        const got = Buffer.from(typeof e.mac === "string" ? e.mac : "", "utf8");
+        if (want.length !== got.length || !crypto.timingSafeEqual(want, got)) {
+          return fail(i, "audit MAC mismatch (entry forged or key wrong)");
+        }
+      }
       res.sha512Entries++;
     }
 
@@ -281,7 +340,10 @@ export function verifyAuditChain(entries: unknown[]): AuditChainVerification {
 }
 
 /** Parse and verify a JSONL audit log file. */
-export function verifyAuditLogFile(logPath: string): AuditChainVerification {
+export function verifyAuditLogFile(
+  logPath: string,
+  opts: { hmacKey?: string } = {}
+): AuditChainVerification {
   const lines = fs
     .readFileSync(logPath, "utf8")
     .split("\n")
@@ -304,7 +366,7 @@ export function verifyAuditLogFile(logPath: string): AuditChainVerification {
       };
     }
   }
-  return verifyAuditChain(entries);
+  return verifyAuditChain(entries, opts);
 }
 
 /** Read the last non-empty line of a file without loading it whole. */
@@ -341,9 +403,21 @@ export class GovernanceAuditLogger {
   /** Set when resuming a legacy SHA-384 log: a transition entry is due. */
   private pendingTransitionFrom: string | null = null;
 
+  get keyed(): boolean {
+    return !!this.hmacKey;
+  }
+
+  get sinkConfigured(): boolean {
+    return !!(this.logPath || this.webhookUrl);
+  }
+
+  /** Count of failed audit file writes (surfaced by audit-cnsa2-posture). */
+  public writeFailures = 0;
+
   constructor(
     private readonly logPath?: string,
-    private readonly webhookUrl?: string
+    private readonly webhookUrl?: string,
+    private readonly hmacKey?: string
   ) {
     if (webhookUrl && isBlockedMetadataHost(webhookUrl)) {
       throw new Error(
@@ -376,17 +450,31 @@ export class GovernanceAuditLogger {
       try {
         fs.mkdirSync(path.dirname(this.logPath), { recursive: true });
         fs.appendFileSync(this.logPath, `${JSON.stringify(entry)}\n`, "utf8");
-      } catch {
-        // Do not break MCP tool execution on audit disk write failure
+      } catch (err) {
+        // Do not break tool execution, but make the failure visible.
+        this.writeFailures += 1;
+        if (this.writeFailures === 1 || this.writeFailures % 100 === 0) {
+          console.error(
+            `[audit] write to MCP_AUDIT_LOG_PATH failed (${this.writeFailures} total): ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
       }
     }
 
     if (this.webhookUrl) {
-      void boundedFetch(this.webhookUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(entry),
-      })
+      const payload = JSON.stringify(entry);
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (this.hmacKey) {
+        headers["X-Audit-Signature"] = `sha512=${crypto
+          .createHmac("sha512", this.hmacKey)
+          .update(payload, "utf8")
+          .digest("hex")}`;
+      }
+      void boundedFetch(
+        this.webhookUrl,
+        { method: "POST", headers, body: payload },
+        { timeoutMs: 5_000, maxResponseBytes: 64 * 1024 }
+      )
         .then((r) => r.body?.cancel())
         .catch(() => {});
     }
@@ -415,6 +503,7 @@ export class GovernanceAuditLogger {
     args: unknown;
     outcome: "ok" | "error";
     durationMs: number;
+    actor?: string;
   }): AuditEntry {
     if (this.pendingTransitionFrom) {
       const legacyTip = this.pendingTransitionFrom;
@@ -431,9 +520,15 @@ export class GovernanceAuditLogger {
       argsHash: sha512Hex(redactSecrets(JSON.stringify(event.args ?? {}))),
       outcome: event.outcome,
       durationMs: event.durationMs,
+      ...(event.actor !== undefined ? { actor: event.actor.slice(0, 128) } : {}),
       prevHash: this.lastHash,
     };
-    const entry: AuditEntry = { ...base, entryHash: sha512Hex(entryCanonical(base)) };
+    const entryHash = sha512Hex(entryCanonical(base));
+    const entry: AuditEntry = {
+      ...base,
+      entryHash,
+      ...(this.hmacKey ? { mac: auditMac(this.hmacKey, entryHash) } : {}),
+    };
     this.lastHash = entry.entryHash;
     this.emit(entry);
     return entry;

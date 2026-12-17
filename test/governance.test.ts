@@ -194,8 +194,8 @@ describe("v2.2 Agentic Governance & CNSA 2.0 Crypto Controls", () => {
   it("issues and enforces single-use HMAC-SHA-512 HITL approval tokens", () => {
     const mgr = new HitlApprovalManager("test-seed");
     const { approvalToken } = mgr.issue("promote-prompt-label", "triage:v2->production", 60);
-    // HMAC-SHA-512 = 64-byte MAC = 86 base64url chars
-    assert.equal(approvalToken.split(".")[1].length, 86);
+    // v1.<claims>.<HMAC-SHA-512>: 64-byte MAC = 86 base64url chars
+    assert.equal(approvalToken.split(".")[2].length, 86);
     assert.equal(mgr.consume(approvalToken, "promote-prompt-label", "wrong-target"), false);
     const second = mgr.issue("promote-prompt-label", "triage:v2->production", 60);
     assert.equal(mgr.consume(second.approvalToken, "promote-prompt-label", "triage:v2->production"), true);

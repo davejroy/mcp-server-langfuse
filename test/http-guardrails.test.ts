@@ -159,10 +159,11 @@ describe("HTTP guardrails (stateless)", () => {
     assert.doesNotMatch(res.body, /baseUrl|127\.0\.0\.1:9/);
   });
 
-  it("serves /ready with circuit state", async () => {
+  it("serves /ready with counts only (M11: no project names or limits disclosed)", async () => {
     const res = await rawRequest(h.port, { path: "/ready" });
     assert.equal(res.status, 200);
-    assert.match(res.body, /"state":"CLOSED"/);
+    assert.match(res.body, /"circuitsOpen":0/);
+    assert.doesNotMatch(res.body, /"project":|maxInflight|default/);
   });
 
   it("rejects unauthenticated and wrong-token MCP requests", async () => {
@@ -217,7 +218,7 @@ describe("HTTP guardrails (stateless)", () => {
     });
     assert.equal(proto.status, 400);
     assert.match(proto.body, /Forbidden key/);
-    const batch = JSON.stringify(Array.from({ length: 101 }, (_, i) => ({ jsonrpc: "2.0", id: i, method: "ping" })));
+    const batch = JSON.stringify(Array.from({ length: 21 }, (_, i) => ({ jsonrpc: "2.0", id: i, method: "ping" })));
     const many = await rawRequest(h.port, { method: "POST", headers: MCP_HEADERS, body: batch });
     assert.ok(many.status === 400 || many.status === 413);
   });

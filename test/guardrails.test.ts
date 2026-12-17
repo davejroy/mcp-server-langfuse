@@ -337,12 +337,10 @@ describe("circuit breaker failure classification", () => {
 });
 
 describe("HITL approvals", () => {
-  it("caps outstanding tokens and consumes single-use", () => {
-    const mgr = new HitlApprovalManager("seed");
-    const first = mgr.issue("create-prompt", "default:x");
-    for (let i = 0; i < HitlApprovalManager.MAX_PENDING + 50; i++) mgr.issue("a", String(i));
-    assert.ok(mgr.pendingCount <= HitlApprovalManager.MAX_PENDING);
-    assert.equal(mgr.consume(first.approvalToken, "create-prompt", "default:x"), false, "oldest evicted");
+  it("issuing holds no server state, binds action/target and is single-use", () => {
+    const mgr = new HitlApprovalManager("seed-0123456789-0123456789-0123456789");
+    for (let i = 0; i < 5000; i++) mgr.issue("a", String(i));
+    assert.equal(mgr.consumedCount, 0, "minting allocates nothing server-side");
     const t = mgr.issue("create-prompt", "default:y");
     assert.equal(mgr.consume(t.approvalToken, "create-prompt", "default:other"), false);
     const t2 = mgr.issue("create-prompt", "default:y");
@@ -358,13 +356,11 @@ describe("HTTP exposure policy and limits config", () => {
     assert.match(checkHttpExposure(loadConfig({ ...base, MCP_HTTP_HOST: "0.0.0.0" })) ?? "", /Refusing/);
   });
 
-  it("allows the container case (0.0.0.0 + token), loopback without token, and the explicit override", () => {
+  it("allows the container case (0.0.0.0 + token) and the explicit override; refuses loopback without auth (H3)", () => {
     assert.equal(checkHttpExposure(loadConfig({ ...base, MCP_HTTP_HOST: "0.0.0.0", MCP_AUTH_TOKEN: "t" })), null);
-    assert.equal(checkHttpExposure(loadConfig({ ...base, MCP_HTTP_HOST: "127.0.0.1" })), null);
+    assert.match(checkHttpExposure(loadConfig({ ...base, MCP_HTTP_HOST: "127.0.0.1" })) ?? "", /Refusing/);
     assert.equal(
-      checkHttpExposure(
-        loadConfig({ ...base, MCP_HTTP_HOST: "0.0.0.0", MCP_ALLOW_UNAUTHENTICATED_NONLOOPBACK: "true" })
-      ),
+      checkHttpExposure(loadConfig({ ...base, MCP_HTTP_HOST: "0.0.0.0", MCP_ALLOW_UNAUTHENTICATED: "true" })),
       null
     );
   });

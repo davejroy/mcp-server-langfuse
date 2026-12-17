@@ -7,24 +7,64 @@ import { redactSecrets, serializeSafePayload } from "./security.js";
  */
 export const VARIABLE_REGEX = /^[a-zA-Z][a-zA-Z0-9_]*$/;
 
-/** Matches mustache placeholders like `{{variable}}` or `{{ variable }}`. */
-export const MUSTACHE_REGEX = /{{\s*([^{}]*?)\s*}}/g;
+/**
+ * Longest template the linter / variable extractor will scan. Prompts larger
+ * than this are still stored and served; only the lint is skipped.
+ */
+export const MAX_LINT_CHARS = 500_000;
 
-/** Matches mustache placeholders that span multiple lines (usually a typo). */
-export const MULTILINE_VARIABLE_REGEX = /{{[^}]*\n[^}]*}}/g;
+interface Placeholder {
+  /** Raw text between `{{` and `}}`. */
+  inner: string;
+}
 
-/** Matches unclosed opening mustache braces. */
-export const UNCLOSED_VARIABLE_REGEX = /{{(?![^{]*}})/g;
+/**
+ * Linear-time mustache scanner (replaces the former backtracking regexes,
+ * which were cubic / quadratic on inputs like "{{" + 20 KB of spaces).
+ * Uses only indexOf, so the total work is O(n).
+ */
+function scanPlaceholders(template: string): {
+  placeholders: Placeholder[];
+  unclosed: number;
+} {
+  const placeholders: Placeholder[] = [];
+  let unclosed = 0;
+  let pos = 0;
+  const text = template.length > MAX_LINT_CHARS ? template.slice(0, MAX_LINT_CHARS) : template;
+  // `close` caches the first "}}" at/after the current scan point so the
+  // search is never repeated over the same bytes.
+  let close = -2;
+  while (pos < text.length) {
+    const open = text.indexOf("{{", pos);
+    if (open === -1) break;
+    if (close !== -1 && close < open + 2) close = text.indexOf("}}", open + 2);
+    if (close === -1) {
+      // No closing braces remain: every remaining "{{" is unclosed.
+      for (let p = open; p !== -1; p = text.indexOf("{{", p + 2)) unclosed += 1;
+      break;
+    }
+    const nextOpen = text.indexOf("{{", open + 2);
+    if (nextOpen !== -1 && nextOpen < close) {
+      unclosed += 1;
+      pos = nextOpen;
+      continue;
+    }
+    placeholders.push({ inner: text.slice(open + 2, close) });
+    pos = close + 2;
+  }
+  return { placeholders, unclosed };
+}
 
 export function isValidVariableName(variable: string): boolean {
   return VARIABLE_REGEX.test(variable.trim());
 }
 
 export function extractVariables(mustacheString: string): string[] {
-  const matches = Array.from(mustacheString.matchAll(MUSTACHE_REGEX))
-    .map((match) => match[1].trim())
+  const names = scanPlaceholders(mustacheString)
+    .placeholders.filter((p) => !p.inner.includes("{") && !p.inner.includes("}"))
+    .map((p) => p.inner.trim())
     .filter(isValidVariableName);
-  return [...new Set(matches)];
+  return [...new Set(names)];
 }
 
 export interface TemplateLintResult {
@@ -35,17 +75,18 @@ export interface TemplateLintResult {
 
 export function lintPromptTemplate(template: string): TemplateLintResult {
   const warnings: string[] = [];
-  const multilineMatches = template.match(MULTILINE_VARIABLE_REGEX);
-  if (multilineMatches && multilineMatches.length > 0) {
+  if (template.length > MAX_LINT_CHARS) {
+    warnings.push(`Template exceeds ${MAX_LINT_CHARS} chars; only the first ${MAX_LINT_CHARS} were linted.`);
+  }
+  const { placeholders, unclosed } = scanPlaceholders(template);
+  const multiline = placeholders.filter((p) => p.inner.includes("\n")).length;
+  if (multiline > 0) {
     warnings.push(
-      `Found ${multilineMatches.length} multiline mustache placeholder(s); Langfuse variables should be single-line.`
+      `Found ${multiline} multiline mustache placeholder(s); Langfuse variables should be single-line.`
     );
   }
-  const unclosedMatches = template.match(UNCLOSED_VARIABLE_REGEX);
-  if (unclosedMatches && unclosedMatches.length > 0) {
-    warnings.push(
-      `Found ${unclosedMatches.length} unclosed "{{" placeholder(s).`
-    );
+  if (unclosed > 0) {
+    warnings.push(`Found ${unclosed} unclosed "{{" placeholder(s).`);
   }
   const variables = extractVariables(template);
   return {
@@ -96,6 +137,14 @@ export function resolveTimeRange(
  * Formats a successful MCP tool result with secret redaction and response size
  * bounding to mitigate OWASP LLM02 (Sensitive Info Disclosure) and LLM10 (DoS).
  */
+const outputDefaults = { redact: true, maxChars: 64_000 };
+
+/** Applies MCP_REDACT_SECRETS / MCP_MAX_RESPONSE_CHARS to every okResult. */
+export function configureOutput(opts: { redact: boolean; maxChars: number }): void {
+  outputDefaults.redact = opts.redact;
+  outputDefaults.maxChars = opts.maxChars;
+}
+
 export function okResult(
   payload: unknown,
   options: { redact?: boolean; maxChars?: number } = {}
@@ -105,8 +154,8 @@ export function okResult(
       {
         type: "text",
         text: serializeSafePayload(payload, {
-          redact: options.redact ?? true,
-          maxChars: options.maxChars ?? 64_000,
+          redact: options.redact ?? outputDefaults.redact,
+          maxChars: options.maxChars ?? outputDefaults.maxChars,
         }),
       },
     ],

@@ -25,11 +25,17 @@ export interface GuardrailLimits {
   upstreamTimeoutMs: number;
   /** Maximum upstream response body size (bytes). */
   maxUpstreamResponseBytes: number;
+  /** Maximum concurrent outbound requests (process-wide). */
+  maxConcurrentUpstream: number;
+  /** Maximum requests queued for an upstream slot before failing fast. */
+  maxUpstreamQueue: number;
 }
 
 const limits: GuardrailLimits = {
   upstreamTimeoutMs: 20_000,
-  maxUpstreamResponseBytes: 16 * 1024 * 1024,
+  maxUpstreamResponseBytes: 8 * 1024 * 1024,
+  maxConcurrentUpstream: 32,
+  maxUpstreamQueue: 512,
 };
 
 export function configureGuardrails(next: Partial<GuardrailLimits>): void {
@@ -39,6 +45,66 @@ export function configureGuardrails(next: Partial<GuardrailLimits>): void {
   if (next.maxUpstreamResponseBytes !== undefined && next.maxUpstreamResponseBytes > 0) {
     limits.maxUpstreamResponseBytes = next.maxUpstreamResponseBytes;
   }
+  if (next.maxConcurrentUpstream !== undefined && next.maxConcurrentUpstream > 0) {
+    limits.maxConcurrentUpstream = next.maxConcurrentUpstream;
+  }
+  if (next.maxUpstreamQueue !== undefined && next.maxUpstreamQueue >= 0) {
+    limits.maxUpstreamQueue = next.maxUpstreamQueue;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Process-wide upstream concurrency limit
+// ---------------------------------------------------------------------------
+
+/** Raised when too many upstream requests are already queued. */
+export class UpstreamBusyError extends Error {
+  constructor() {
+    super("Upstream request queue is full; retry later.");
+    this.name = "UpstreamBusyError";
+  }
+}
+
+let activeUpstream = 0;
+const upstreamWaiters: Array<() => void> = [];
+
+/** Current in-flight / queued upstream requests (diagnostics, tests). */
+export function upstreamStats(): { active: number; queued: number } {
+  return { active: activeUpstream, queued: upstreamWaiters.length };
+}
+
+/**
+ * Acquires an upstream slot. Bounds the total outbound fan-out (e.g. a
+ * prompts/list that enriches 50 prompts, or many parallel tool calls) no
+ * matter how requests arrive. Waiting honours `signal` (timeouts / cancel).
+ */
+async function acquireUpstream(signal: AbortSignal): Promise<() => void> {
+  const release = () => {
+    activeUpstream -= 1;
+    const next = upstreamWaiters.shift();
+    if (next) next();
+  };
+  if (activeUpstream < limits.maxConcurrentUpstream) {
+    activeUpstream += 1;
+    return release;
+  }
+  if (upstreamWaiters.length >= limits.maxUpstreamQueue) throw new UpstreamBusyError();
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      const i = upstreamWaiters.indexOf(wake);
+      if (i >= 0) upstreamWaiters.splice(i, 1);
+      reject(signal.reason ?? new Error("aborted"));
+    };
+    const wake = () => {
+      signal.removeEventListener("abort", onAbort);
+      activeUpstream += 1;
+      resolve();
+    };
+    if (signal.aborted) return onAbort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    upstreamWaiters.push(wake);
+  });
+  return release;
 }
 
 export function getGuardrailLimits(): Readonly<GuardrailLimits> {
@@ -190,9 +256,12 @@ export async function boundedFetch(
   const signal = signals.length === 1 ? timeoutSignal : AbortSignal.any(signals);
 
   let res: Response;
+  let release: (() => void) | undefined;
   try {
+    release = await acquireUpstream(signal);
     res = await doFetch(input, { ...init, signal });
   } catch (err) {
+    release?.();
     if (timeoutSignal.aborted && !toolSignal?.aborted && !init.signal?.aborted) {
       throw new UpstreamTimeoutError(timeoutMs, url);
     }
@@ -201,6 +270,9 @@ export async function boundedFetch(
     }
     throw err;
   }
+  // The slot covers connection + headers; body streaming is bounded by the
+  // timeout signal and the byte cap.
+  release();
 
   const declared = Number(res.headers.get("content-length") ?? "NaN");
   if (Number.isFinite(declared) && declared > maxBytes) {

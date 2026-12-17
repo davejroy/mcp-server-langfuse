@@ -78,15 +78,16 @@ async function main(): Promise<void> {
     console.error(`[${SERVER_NAME}] ${exposureError}`);
     process.exit(1);
   }
-  if (config.transport === "http" && config.allowUnauthenticatedNonLoopback && !config.authToken && !config.oauthIssuer) {
+  if (config.transport === "http" && config.allowUnauthenticated && !config.authToken && !config.oauthIssuer) {
     console.error(
-      `[${SERVER_NAME}] WARNING: serving HTTP on ${config.httpHost} WITHOUT authentication (MCP_ALLOW_UNAUTHENTICATED_NONLOOPBACK=true).`
+      `[${SERVER_NAME}] WARNING: serving HTTP on ${config.httpHost} WITHOUT authentication (MCP_ALLOW_UNAUTHENTICATED=true).`
     );
   }
 
   configureGuardrails({
     upstreamTimeoutMs: config.upstreamTimeoutMs,
     maxUpstreamResponseBytes: config.maxUpstreamResponseBytes,
+    maxConcurrentUpstream: config.maxUpstreamConcurrency,
   });
 
   const registry = new LangfuseProjectRegistry(config);
@@ -99,8 +100,14 @@ async function main(): Promise<void> {
     serviceVersion: SERVER_VERSION,
     transport: config.transport,
   });
-  const auditLogger = new GovernanceAuditLogger(config.auditLogPath, config.auditWebhookUrl);
-  const approvals = new HitlApprovalManager(config.hitlSecret ?? config.authToken);
+  const auditLogger = new GovernanceAuditLogger(
+    config.auditLogPath,
+    config.auditWebhookUrl,
+    config.auditHmacKey
+  );
+  // Dedicated approval key (never derived from MCP_AUTH_TOKEN). Without one,
+  // a random per-process key is used and no out-of-band token can verify.
+  const approvals = new HitlApprovalManager(config.approvalSecret);
   const build = () => createLangfuseMcpServer(registry, config, tracer, auditLogger, approvals);
 
   let stopTransport: Stopper = async () => {};
