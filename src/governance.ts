@@ -1,6 +1,9 @@
 /**
  * Agentic governance, anomaly detection, reasoning forensics, HITL approvals,
- * and SHA-384 tamper-evident audit logging (CNSA 2.0 aligned hashing).
+ * and SHA-512 tamper-evident audit logging (CNSA 2.0 aligned hashing).
+ *
+ * House standard: SHA-512 wherever possible. SHA-384 is retained ONLY to
+ * verify legacy audit-chain entries written before the SHA-512 migration.
  */
 
 import crypto from "node:crypto";
@@ -9,14 +12,23 @@ import path from "node:path";
 import { isBlockedMetadataHost, redactSecrets } from "./security.js";
 
 /**
- * CNSA 2.0 aligned hash helper (SHA-384, FIPS 180-4).
+ * SHA-512 hex digest (FIPS 180-4). House-standard hash for new audit entries.
+ */
+export function sha512Hex(input: string): string {
+  return crypto.createHash("sha512").update(input, "utf8").digest("hex");
+}
+
+/**
+ * SHA-384 hex digest. Exception to the SHA-512 house standard: kept only so
+ * legacy (pre-migration) audit-chain entries can still be verified. Do not
+ * use for new data.
  */
 export function sha384Hex(input: string): string {
   return crypto.createHash("sha384").update(input, "utf8").digest("hex");
 }
 
 // ---------------------------------------------------------------------------
-// 1. Human-in-the-Loop (HITL) Approval Nonces (HMAC-SHA-384)
+// 1. Human-in-the-Loop (HITL) Approval Nonces (HMAC-SHA-512)
 // ---------------------------------------------------------------------------
 
 export interface ApprovalRecord {
@@ -26,17 +38,20 @@ export interface ApprovalRecord {
 }
 
 /**
- * Issues and verifies short-lived HMAC-SHA-384 approval tokens for high-risk
+ * Issues and verifies short-lived HMAC-SHA-512 approval tokens for high-risk
  * MCP write operations (e.g., promoting prompts to 'production').
+ *
+ * Tokens are in-memory, single-use and short-lived, so moving from
+ * HMAC-SHA-384 to HMAC-SHA-512 needs no migration path.
  */
 export class HitlApprovalManager {
   private readonly signingKey: Buffer;
   private readonly pending = new Map<string, ApprovalRecord>();
 
   constructor(secretSeed?: string) {
-    // Derive a 384-bit signing key using SHA-384 (CNSA 2.0 aligned)
-    const raw = secretSeed ?? crypto.randomBytes(48).toString("hex");
-    this.signingKey = crypto.createHash("sha384").update(raw, "utf8").digest();
+    // Derive a 512-bit signing key using SHA-512 (house standard)
+    const raw = secretSeed ?? crypto.randomBytes(64).toString("hex");
+    this.signingKey = crypto.createHash("sha512").update(raw, "utf8").digest();
   }
 
   issue(action: string, target: string, ttlSeconds = 300): {
@@ -44,10 +59,10 @@ export class HitlApprovalManager {
     expiresAt: string;
   } {
     const expiresAtMs = Date.now() + ttlSeconds * 1000;
-    const nonce = crypto.randomBytes(24).toString("hex");
+    const nonce = crypto.randomBytes(32).toString("hex");
     const payload = `${action}|${target}|${expiresAtMs}|${nonce}`;
     const mac = crypto
-      .createHmac("sha384", this.signingKey)
+      .createHmac("sha512", this.signingKey)
       .update(payload, "utf8")
       .digest("base64url");
     const token = `${nonce}.${mac}`;
@@ -68,10 +83,31 @@ export class HitlApprovalManager {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Tamper-Evident SHA-384 Hash-Chained Audit Logger (JSONL + Webhook)
+// 2. Tamper-Evident SHA-512 Hash-Chained Audit Logger (JSONL + Webhook)
 // ---------------------------------------------------------------------------
+//
+// Chain format history:
+//   - Legacy (<= 2.2.0): entries have no "alg" field, hash with SHA-384, and
+//     carry "argsHashSha384". Genesis prevHash is 96 zeros.
+//   - Current: entries carry "alg": "sha512" and "argsHash", hash with SHA-512,
+//     and bind the algorithm into the hashed canonical string so an entry
+//     cannot be relabelled. Genesis prevHash is 128 zeros.
+//
+// Migration is one-way. When a SHA-512 logger resumes a log whose tail is a
+// legacy entry, it first writes an "alg-transition" entry whose prevHash is
+// the legacy SHA-384 tip; later SHA-512 entries chain from the transition.
 
-export interface AuditEntry {
+export const AUDIT_HASH_ALG = "sha512" as const;
+export const LEGACY_AUDIT_HASH_ALG = "sha384" as const;
+export type AuditHashAlg = typeof AUDIT_HASH_ALG | typeof LEGACY_AUDIT_HASH_ALG;
+
+const GENESIS: Record<AuditHashAlg, string> = {
+  sha384: "0".repeat(96),
+  sha512: "0".repeat(128),
+};
+
+/** Legacy (pre-migration) SHA-384 audit entry. */
+export interface LegacyAuditEntry {
   timestamp: string;
   tool: string;
   project: string;
@@ -83,8 +119,206 @@ export interface AuditEntry {
   entryHash: string;
 }
 
+/** Current SHA-512 audit entry for a tool call. */
+export interface AuditEntry {
+  alg: typeof AUDIT_HASH_ALG;
+  timestamp: string;
+  tool: string;
+  project: string;
+  transport: string;
+  argsHash: string;
+  outcome: "ok" | "error";
+  durationMs: number;
+  prevHash: string;
+  entryHash: string;
+}
+
+/** Marker entry recording the one-way SHA-384 -> SHA-512 transition. */
+export interface AuditTransitionEntry {
+  type: "alg-transition";
+  alg: typeof AUDIT_HASH_ALG;
+  fromAlg: typeof LEGACY_AUDIT_HASH_ALG;
+  timestamp: string;
+  prevHash: string;
+  entryHash: string;
+}
+
+export type AnyAuditEntry = AuditEntry | AuditTransitionEntry | LegacyAuditEntry;
+
+function legacyCanonical(e: LegacyAuditEntry): string {
+  return `${e.timestamp}|${e.tool}|${e.project}|${e.transport}|${e.argsHashSha384}|${e.outcome}|${e.durationMs}|${e.prevHash}`;
+}
+
+function entryCanonical(e: Omit<AuditEntry, "entryHash">): string {
+  return `v2|${e.alg}|${e.timestamp}|${e.tool}|${e.project}|${e.transport}|${e.argsHash}|${e.outcome}|${e.durationMs}|${e.prevHash}`;
+}
+
+function transitionCanonical(e: Omit<AuditTransitionEntry, "entryHash">): string {
+  return `v2|${e.alg}|${e.timestamp}|${e.type}|${e.fromAlg}->${e.alg}|${e.prevHash}`;
+}
+
+/** Algorithm of a stored entry; entries without "alg" are legacy SHA-384. */
+export function auditEntryAlg(entry: { alg?: unknown }): AuditHashAlg | null {
+  if (entry.alg === undefined) return LEGACY_AUDIT_HASH_ALG;
+  if (entry.alg === AUDIT_HASH_ALG) return AUDIT_HASH_ALG;
+  return null;
+}
+
+export interface AuditChainVerification {
+  valid: boolean;
+  entries: number;
+  legacyEntries: number;
+  sha512Entries: number;
+  transitions: number;
+  /** Legacy loggers restarted from genesis on every process start. */
+  legacyGenesisRestarts: number;
+  lastHash: string | null;
+  /** 0-based index of the first failing entry, when invalid. */
+  errorIndex?: number;
+  error?: string;
+}
+
+/**
+ * Verify a hash-chained audit log. Accepts a legacy SHA-384 segment followed
+ * by a SHA-512 segment (joined by an explicit "alg-transition" entry), and
+ * rejects any downgrade from SHA-512 back to SHA-384.
+ */
+export function verifyAuditChain(entries: unknown[]): AuditChainVerification {
+  const res: AuditChainVerification = {
+    valid: true,
+    entries: entries.length,
+    legacyEntries: 0,
+    sha512Entries: 0,
+    transitions: 0,
+    legacyGenesisRestarts: 0,
+    lastHash: null,
+  };
+  const fail = (i: number, msg: string): AuditChainVerification => ({
+    ...res,
+    valid: false,
+    errorIndex: i,
+    error: msg,
+  });
+
+  let prevHash: string | null = null;
+  let prevAlg: AuditHashAlg | null = null;
+
+  for (let i = 0; i < entries.length; i++) {
+    const raw = entries[i];
+    if (!raw || typeof raw !== "object") return fail(i, "entry is not an object");
+    const e = raw as Record<string, unknown>;
+    const alg = auditEntryAlg(e);
+    if (!alg) return fail(i, `unsupported hash algorithm '${String(e.alg)}'`);
+    if (typeof e.prevHash !== "string" || typeof e.entryHash !== "string") {
+      return fail(i, "missing prevHash/entryHash");
+    }
+
+    if (alg === LEGACY_AUDIT_HASH_ALG) {
+      if (prevAlg === AUDIT_HASH_ALG) {
+        return fail(i, "algorithm downgrade: sha384 entry after sha512 entries");
+      }
+      if (e.prevHash !== prevHash) {
+        // Pre-migration loggers did not resume from the log tail, so each
+        // process start began a fresh legacy chain at the SHA-384 genesis.
+        if (e.prevHash !== GENESIS.sha384) return fail(i, "broken chain link (prevHash mismatch)");
+        if (prevHash !== null) res.legacyGenesisRestarts++;
+      }
+      if (sha384Hex(legacyCanonical(e as unknown as LegacyAuditEntry)) !== e.entryHash) {
+        return fail(i, "entryHash mismatch (sha384 entry tampered)");
+      }
+      res.legacyEntries++;
+    } else if (e.type === "alg-transition") {
+      if (e.fromAlg !== LEGACY_AUDIT_HASH_ALG) return fail(i, "transition has unsupported fromAlg");
+      if (prevAlg !== LEGACY_AUDIT_HASH_ALG || prevHash === null) {
+        return fail(i, "alg-transition entry must directly follow a legacy sha384 entry");
+      }
+      if (e.prevHash !== prevHash) return fail(i, "broken chain link (prevHash mismatch)");
+      if (sha512Hex(transitionCanonical(e as unknown as AuditTransitionEntry)) !== e.entryHash) {
+        return fail(i, "entryHash mismatch (transition entry tampered)");
+      }
+      res.transitions++;
+    } else {
+      if (prevAlg === LEGACY_AUDIT_HASH_ALG) {
+        return fail(i, "sha512 entry follows legacy sha384 entry without an alg-transition entry");
+      }
+      if (prevHash === null) {
+        if (e.prevHash !== GENESIS.sha512) return fail(i, "first entry does not start at genesis");
+      } else if (e.prevHash !== prevHash) {
+        return fail(i, "broken chain link (prevHash mismatch)");
+      }
+      if (sha512Hex(entryCanonical(e as unknown as AuditEntry)) !== e.entryHash) {
+        return fail(i, "entryHash mismatch (sha512 entry tampered)");
+      }
+      res.sha512Entries++;
+    }
+
+    prevHash = e.entryHash;
+    prevAlg = alg;
+    res.lastHash = prevHash;
+  }
+  return res;
+}
+
+/** Parse and verify a JSONL audit log file. */
+export function verifyAuditLogFile(logPath: string): AuditChainVerification {
+  const lines = fs
+    .readFileSync(logPath, "utf8")
+    .split("\n")
+    .filter((l) => l.trim().length > 0);
+  const entries: unknown[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    try {
+      entries.push(JSON.parse(lines[i]));
+    } catch {
+      return {
+        valid: false,
+        entries: lines.length,
+        legacyEntries: 0,
+        sha512Entries: 0,
+        transitions: 0,
+        legacyGenesisRestarts: 0,
+        lastHash: null,
+        errorIndex: i,
+        error: "invalid JSON line",
+      };
+    }
+  }
+  return verifyAuditChain(entries);
+}
+
+/** Read the last non-empty line of a file without loading it whole. */
+function readLastLine(filePath: string): string | null {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const size = fs.fstatSync(fd).size;
+    if (size === 0) return null;
+    const chunk = 64 * 1024;
+    let pos = size;
+    let tail = "";
+    while (pos > 0) {
+      const len = Math.min(chunk, pos);
+      pos -= len;
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, pos);
+      tail = buf.toString("utf8") + tail;
+      const trimmed = tail.replace(/\s+$/, "");
+      const nl = trimmed.lastIndexOf("\n");
+      if (nl >= 0) return trimmed.slice(nl + 1);
+      if (pos === 0) return trimmed || null;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 export class GovernanceAuditLogger {
-  private lastHash = "0".repeat(96); // 384-bit genesis hash
+  private lastHash = GENESIS.sha512; // 512-bit genesis hash
+  /** Set when resuming a legacy SHA-384 log: a transition entry is due. */
+  private pendingTransitionFrom: string | null = null;
 
   constructor(
     private readonly logPath?: string,
@@ -95,37 +329,28 @@ export class GovernanceAuditLogger {
         "MCP_AUDIT_WEBHOOK_URL cannot target cloud metadata or link-local addresses."
       );
     }
+    if (logPath) this.resumeFromLog(logPath);
   }
 
-  record(event: {
-    tool: string;
-    project: string;
-    transport: string;
-    args: unknown;
-    outcome: "ok" | "error";
-    durationMs: number;
-  }): AuditEntry {
-    const timestamp = new Date().toISOString();
-    const argsHashSha384 = sha384Hex(
-      redactSecrets(JSON.stringify(event.args ?? {}))
-    );
-    const prevHash = this.lastHash;
-    const canonical = `${timestamp}|${event.tool}|${event.project}|${event.transport}|${argsHashSha384}|${event.outcome}|${event.durationMs}|${prevHash}`;
-    const entryHash = sha384Hex(canonical);
-    this.lastHash = entryHash;
+  /** Continue the chain from an existing log's tail (legacy or current). */
+  private resumeFromLog(logPath: string): void {
+    const last = readLastLine(logPath);
+    if (!last) return;
+    try {
+      const tail = JSON.parse(last) as Record<string, unknown>;
+      if (typeof tail.entryHash !== "string") return;
+      const alg = auditEntryAlg(tail);
+      if (alg === AUDIT_HASH_ALG) {
+        this.lastHash = tail.entryHash;
+      } else if (alg === LEGACY_AUDIT_HASH_ALG) {
+        this.pendingTransitionFrom = tail.entryHash;
+      }
+    } catch {
+      // Unparseable tail: start a fresh SHA-512 chain; verification will flag it.
+    }
+  }
 
-    const entry: AuditEntry = {
-      timestamp,
-      tool: event.tool,
-      project: event.project,
-      transport: event.transport,
-      argsHashSha384,
-      outcome: event.outcome,
-      durationMs: event.durationMs,
-      prevHash,
-      entryHash,
-    };
-
+  private emit(entry: AuditEntry | AuditTransitionEntry): void {
     if (this.logPath) {
       try {
         fs.mkdirSync(path.dirname(this.logPath), { recursive: true });
@@ -142,7 +367,52 @@ export class GovernanceAuditLogger {
         body: JSON.stringify(entry),
       }).catch(() => {});
     }
+  }
 
+  private writeTransition(legacyTip: string): void {
+    const base: Omit<AuditTransitionEntry, "entryHash"> = {
+      type: "alg-transition",
+      alg: AUDIT_HASH_ALG,
+      fromAlg: LEGACY_AUDIT_HASH_ALG,
+      timestamp: new Date().toISOString(),
+      prevHash: legacyTip,
+    };
+    const entry: AuditTransitionEntry = {
+      ...base,
+      entryHash: sha512Hex(transitionCanonical(base)),
+    };
+    this.emit(entry);
+    this.lastHash = entry.entryHash;
+  }
+
+  record(event: {
+    tool: string;
+    project: string;
+    transport: string;
+    args: unknown;
+    outcome: "ok" | "error";
+    durationMs: number;
+  }): AuditEntry {
+    if (this.pendingTransitionFrom) {
+      const legacyTip = this.pendingTransitionFrom;
+      this.pendingTransitionFrom = null;
+      this.writeTransition(legacyTip);
+    }
+
+    const base: Omit<AuditEntry, "entryHash"> = {
+      alg: AUDIT_HASH_ALG,
+      timestamp: new Date().toISOString(),
+      tool: event.tool,
+      project: event.project,
+      transport: event.transport,
+      argsHash: sha512Hex(redactSecrets(JSON.stringify(event.args ?? {}))),
+      outcome: event.outcome,
+      durationMs: event.durationMs,
+      prevHash: this.lastHash,
+    };
+    const entry: AuditEntry = { ...base, entryHash: sha512Hex(entryCanonical(base)) };
+    this.lastHash = entry.entryHash;
+    this.emit(entry);
     return entry;
   }
 
