@@ -125,7 +125,8 @@ function makeConfig(env: Record<string, string>, overrides: Partial<ServerConfig
 
 async function startHttp(
   overrides: Partial<ServerConfig>,
-  env: Record<string, string> = {}
+  env: Record<string, string> = {},
+  log: (m: string) => void = () => {}
 ): Promise<{ app: HttpApp; port: number; close(): Promise<void> }> {
   const config = makeConfig(
     {
@@ -145,7 +146,7 @@ async function startHttp(
     createMcpServer: () => createLangfuseMcpServer(registry, config, tracer()),
     serverName: "mcp-server-langfuse",
     serverVersion: "test",
-    log: () => {},
+    log,
   });
   const { port } = await app.listen();
   return {
@@ -616,12 +617,13 @@ describe("M9: keyed audit chain, actor, signed webhook, surfaced failures", () =
     actor,
   });
 
-  it("MACs entries with MCP_AUDIT_HMAC_KEY so a rewritten history fails verification", () => {
+  it("MACs entries with MCP_AUDIT_HMAC_KEY so a rewritten history fails verification", async () => {
     const logPath = path.join(dir, "keyed.jsonl");
     const key = "audit-key-0123456789-0123456789";
     const logger = new GovernanceAuditLogger(logPath, undefined, key);
     logger.record(ev("t1", "client-abc"));
     logger.record(ev("t2", "client-abc"));
+    await logger.flush();
     assert.equal(verifyAuditLogFile(logPath, { hmacKey: key }).valid, true);
     assert.equal(verifyAuditLogFile(logPath, { hmacKey: "wrong-key" }).valid, false);
     const lines = fs.readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
@@ -664,7 +666,7 @@ describe("M9: keyed audit chain, actor, signed webhook, surfaced failures", () =
     }
   });
 
-  it("counts and reports audit write failures instead of swallowing them", () => {
+  it("L8/M9: writes asynchronously and counts write failures instead of swallowing them", async () => {
     const blocker = path.join(dir, "not-a-dir");
     fs.writeFileSync(blocker, "x");
     const logger = new GovernanceAuditLogger(path.join(blocker, "audit.jsonl"));
@@ -672,6 +674,8 @@ describe("M9: keyed audit chain, actor, signed webhook, surfaced failures", () =
     console.error = () => {};
     try {
       logger.record(ev("t"));
+      assert.equal(logger.writeFailures, 0, "record() returns before any disk I/O");
+      await logger.flush();
     } finally {
       console.error = origError;
     }
@@ -688,6 +692,7 @@ describe("M9: keyed audit chain, actor, signed webhook, surfaced failures", () =
     } finally {
       await c.close();
     }
+    await audit.flush();
     const tools = fs
       .readFileSync(logPath, "utf8")
       .trim()
@@ -695,6 +700,23 @@ describe("M9: keyed audit chain, actor, signed webhook, surfaced failures", () =
       .map((l) => JSON.parse(l).tool as string);
     assert.ok(tools.includes("prompts/list"), tools.join(","));
     assert.ok(tools.some((t) => t.startsWith("resource ")), tools.join(","));
+  });
+
+  it("logs rejected auth as a throttled security event without the credential", async () => {
+    const lines: string[] = [];
+    const h = await startHttp({}, {}, (m) => lines.push(m));
+    try {
+      await request(h.port, {
+        headers: { ...MCP_HEADERS, Authorization: "Bearer wrong-secret-value" },
+        body: rpc("tools/list"),
+      });
+      await request(h.port, { headers: { ...MCP_HEADERS, Authorization: "Bearer x" }, body: rpc("tools/list") });
+    } finally {
+      await h.close();
+    }
+    const events = lines.filter((l) => l.includes("security_event=auth_rejected"));
+    assert.equal(events.length, 1, "throttled to one line");
+    assert.ok(!lines.join("\n").includes("wrong-secret-value"));
   });
 
   it("audit-cnsa2-posture reports WARN when the chain is unkeyed", async () => {

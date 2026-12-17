@@ -102,12 +102,13 @@ describe("v2.2 Agentic Governance & CNSA 2.0 Crypto Controls", () => {
     assert.equal(v2.legacyGenesisRestarts, 1);
   });
 
-  it("resumes a legacy log with an alg-transition entry and verifies the mixed chain", () => {
+  it("resumes a legacy log with an alg-transition entry and verifies the mixed chain", async () => {
     const legacy = legacyChain(3);
     const logPath = tmpLog(legacy);
     const logger = new GovernanceAuditLogger(logPath);
     logger.record(ev("new-1"));
     logger.record(ev("new-2"));
+    await logger.flush();
 
     const all = readLog(logPath);
     assert.equal(all.length, 6);
@@ -129,15 +130,18 @@ describe("v2.2 Agentic Governance & CNSA 2.0 Crypto Controls", () => {
     // A second restart resumes the SHA-512 chain without another transition
     const logger2 = new GovernanceAuditLogger(logPath);
     logger2.record(ev("new-3"));
+    await logger2.flush();
     const v2 = verifyAuditLogFile(logPath);
     assert.equal(v2.valid, true, v2.error);
     assert.equal(v2.transitions, 1);
     assert.equal(v2.sha512Entries, 3);
   });
 
-  it("rejects a sha512 -> sha384 downgrade and a missing transition entry", () => {
+  it("rejects a sha512 -> sha384 downgrade and a missing transition entry", async () => {
     const logPath = tmpLog(legacyChain(2));
-    new GovernanceAuditLogger(logPath).record(ev("new-1"));
+    const lg = new GovernanceAuditLogger(logPath);
+    lg.record(ev("new-1"));
+    await lg.flush();
     const mixed = readLog(logPath);
     const last = mixed[mixed.length - 1];
 
@@ -160,11 +164,12 @@ describe("v2.2 Agentic Governance & CNSA 2.0 Crypto Controls", () => {
     assert.match(v3.error ?? "", /alg-transition/);
   });
 
-  it("detects tampering in both the legacy and the SHA-512 segment", () => {
+  it("detects tampering in both the legacy and the SHA-512 segment", async () => {
     const logPath = tmpLog(legacyChain(3));
     const logger = new GovernanceAuditLogger(logPath);
     logger.record(ev("new-1"));
     logger.record(ev("new-2"));
+    await logger.flush();
     const base = readLog(logPath);
     assert.equal(verifyAuditChain(base).valid, true);
 

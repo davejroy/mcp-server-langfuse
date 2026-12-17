@@ -445,19 +445,64 @@ export class GovernanceAuditLogger {
     }
   }
 
+  /** Lines waiting for the async writer, and the writer's promise. */
+  private queue: string[] = [];
+  private writing: Promise<void> | null = null;
+  private dirReady = false;
+  /** Hard cap on queued lines; beyond it lines are dropped and counted. */
+  static readonly MAX_QUEUED_LINES = 10_000;
+
+  private noteWriteFailure(err: unknown): void {
+    this.writeFailures += 1;
+    if (this.writeFailures === 1 || this.writeFailures % 100 === 0) {
+      console.error(
+        `[audit] write to MCP_AUDIT_LOG_PATH failed (${this.writeFailures} total): ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  /**
+   * Append-only async writer: one fs.appendFile per drained batch, never
+   * blocking the event loop on the tool-call path. Order is preserved.
+   */
+  private drain(): Promise<void> {
+    if (this.writing) return this.writing;
+    const logPath = this.logPath!;
+    this.writing = (async () => {
+      while (this.queue.length > 0) {
+        const batch = this.queue.join("");
+        const lines = this.queue.length;
+        this.queue = [];
+        try {
+          if (!this.dirReady) {
+            await fs.promises.mkdir(path.dirname(logPath), { recursive: true });
+            this.dirReady = true;
+          }
+          await fs.promises.appendFile(logPath, batch, "utf8");
+        } catch (err) {
+          for (let i = 0; i < lines; i++) this.noteWriteFailure(err);
+        }
+      }
+    })().finally(() => {
+      this.writing = null;
+    });
+    return this.writing;
+  }
+
+  /** Resolves once every recorded entry has been written (or failed). */
+  async flush(): Promise<void> {
+    while (this.writing || this.queue.length > 0) {
+      await (this.writing ?? this.drain());
+    }
+  }
+
   private emit(entry: AuditEntry | AuditTransitionEntry): void {
     if (this.logPath) {
-      try {
-        fs.mkdirSync(path.dirname(this.logPath), { recursive: true });
-        fs.appendFileSync(this.logPath, `${JSON.stringify(entry)}\n`, "utf8");
-      } catch (err) {
-        // Do not break tool execution, but make the failure visible.
-        this.writeFailures += 1;
-        if (this.writeFailures === 1 || this.writeFailures % 100 === 0) {
-          console.error(
-            `[audit] write to MCP_AUDIT_LOG_PATH failed (${this.writeFailures} total): ${err instanceof Error ? err.message : String(err)}`
-          );
-        }
+      if (this.queue.length >= GovernanceAuditLogger.MAX_QUEUED_LINES) {
+        this.noteWriteFailure(new Error("audit write queue full (disk too slow?)"));
+      } else {
+        this.queue.push(`${JSON.stringify(entry)}\n`);
+        void this.drain();
       }
     }
 

@@ -125,6 +125,7 @@ async function main(): Promise<void> {
     try {
       await stopTransport();
       await registry.shutdownAll();
+      await auditLogger.flush();
     } catch (err) {
       console.error(`[${SERVER_NAME}] Shutdown error: ${describeForLog(err)}`);
     } finally {
@@ -140,6 +141,7 @@ async function main(): Promise<void> {
       shuttingDown = true;
       await stopTransport();
       await registry.shutdownAll();
+      await auditLogger.flush();
     },
     log: (m) => console.error(`[${SERVER_NAME}] ${m}`),
   });

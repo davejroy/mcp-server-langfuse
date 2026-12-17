@@ -230,6 +230,25 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
   let inflight = 0;
   let draining = false;
 
+  /**
+   * Logs rejected-auth and rate-limit events (client key hashed, never the
+   * credential). At most one line per event type per 10 s, with a count, so
+   * a flood cannot fill the log.
+   */
+  const eventCounts = new Map<string, { n: number; last: number }>();
+  function securityEvent(kind: "auth_rejected" | "rate_limited", clientKey: string): void {
+    const now = Date.now();
+    const e = eventCounts.get(kind) ?? { n: 0, last: 0 };
+    e.n += 1;
+    if (now - e.last >= 10_000) {
+      const who = createHash("sha512").update(clientKey).digest("hex").slice(0, 16);
+      log(`[${deps.serverName}] security_event=${kind} count=${e.n} last_client=${who}`);
+      e.n = 0;
+      e.last = now;
+    }
+    eventCounts.set(kind, e);
+  }
+
   /** Reads the body and charges extra batch messages to the rate limiter. */
   async function readAndCharge(req: http.IncomingMessage, clientKey: string): Promise<unknown> {
     const body = await readJsonBody(req, config.httpMaxBodyBytes);
@@ -430,6 +449,7 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
 
     const auth = await verifyHttpAuth(req, authConfig);
     if (!auth.authorized) {
+      securityEvent("auth_rejected", auth.clientKey);
       // Failed attempts are rate-limited too (slows token guessing).
       const d = rateLimiter.consume(`unauth:${auth.clientKey}`);
       if (!d.allowed) {
@@ -445,6 +465,7 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
     const decision = rateLimiter.consume(auth.clientKey);
     res.setHeader("X-RateLimit-Remaining", String(decision.remaining));
     if (!decision.allowed) {
+      securityEvent("rate_limited", auth.clientKey);
       sendJson(
         res,
         429,
