@@ -1,228 +1,162 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+#!/usr/bin/env node
+/**
+ * Entrypoint for mcp-server-langfuse.
+ *
+ * Supports:
+ * - `stdio` (default): Local subprocess transport for Claude Desktop, Claude Code,
+ *   and Codex CLI.
+ * - `http`: Streamable HTTP transport (`POST/GET/DELETE /mcp`, stateless by
+ *   default) with Bearer or OAuth 2.1 (RFC 9728) authentication, DNS-rebinding
+ *   protection, per-client rate limiting, `/health` (liveness) and `/ready`
+ *   (readiness) probes. See src/http-server.ts.
+ *
+ * Crash guardrails: process-level uncaughtException / unhandledRejection
+ * handlers, graceful SIGTERM/SIGINT drain with a hard deadline.
+ */
+
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { checkHttpExposure, loadConfig, type ServerConfig } from "./config.js";
+import { GovernanceAuditLogger, HitlApprovalManager } from "./governance.js";
+import { configureGuardrails, describeForLog, installProcessGuards } from "./guardrails.js";
+import { createHttpApp } from "./http-server.js";
+import { LangfuseProjectRegistry } from "./langfuse-client.js";
+import { redactSecrets } from "./security.js";
 import {
-  ListPromptsRequestSchema,
-  ListPromptsRequest,
-  ListPromptsResult,
-  GetPromptRequestSchema,
-  GetPromptRequest,
-  GetPromptResult,
-  CallToolResult,
-} from "@modelcontextprotocol/sdk/types.js";
-import { Langfuse, ChatPromptClient } from "langfuse";
-import { extractVariables } from "./utils.js";
-import { z } from "zod";
+  createLangfuseMcpServer,
+  SERVER_NAME,
+  SERVER_VERSION,
+} from "./server.js";
+import { SelfTracer } from "./telemetry.js";
 
-// Requires Environment Variables
-const langfuse = new Langfuse();
+type Stopper = () => Promise<void>;
 
-// Create MCP server instance with a "prompts" capability.
-const server = new McpServer(
-  {
-    name: "langfuse-prompts",
-    version: "1.0.0",
-  },
-  {
-    capabilities: {
-      prompts: {},
-    },
-  }
-);
-
-async function listPromptsHandler(
-  request: ListPromptsRequest
-): Promise<ListPromptsResult> {
-  try {
-    const cursor = request.params?.cursor;
-    const page = cursor ? Number(cursor) : 1;
-    if (cursor !== undefined && isNaN(page)) {
-      throw new Error("Cursor must be a valid number");
-    }
-
-    const res = await langfuse.api.promptsList({
-      limit: 100,
-      page,
-      label: "production",
-    });
-
-    const resPrompts: ListPromptsResult["prompts"] = await Promise.all(
-      res.data.map(async (i) => {
-        const prompt = await langfuse.getPrompt(i.name, undefined, {
-          cacheTtlSeconds: 0,
-        });
-        const variables = extractVariables(JSON.stringify(prompt.prompt));
-        return {
-          name: i.name,
-          arguments: variables.map((v) => ({
-            name: v,
-            required: false,
-          })),
-        };
-      })
-    );
-
-    return {
-      prompts: resPrompts,
-      nextCursor:
-        res.meta.totalPages > page ? (page + 1).toString() : undefined,
-    };
-  } catch (error) {
-    console.error("Error fetching prompts:", error);
-    throw new Error("Failed to fetch prompts");
-  }
-}
-
-async function getPromptHandler(
-  request: GetPromptRequest
-): Promise<GetPromptResult> {
-  const promptName: string = request.params.name;
-  const args = request.params.arguments || {};
-
-  try {
-    // Initialize Langfuse client and fetch the prompt by name.
-    let compiledTextPrompt: string | undefined;
-    let compiledChatPrompt: ChatPromptClient["prompt"] | undefined; // Langfuse chat prompt type
-
-    try {
-      // try chat prompt type first
-      const prompt = await langfuse.getPrompt(promptName, undefined, {
-        type: "chat",
-      });
-      if (prompt.type !== "chat") {
-        throw new Error(`Prompt '${promptName}' is not a chat prompt`);
-      }
-      compiledChatPrompt = prompt.compile(args);
-    } catch (error) {
-      // fallback to text prompt type
-      const prompt = await langfuse.getPrompt(promptName, undefined, {
-        type: "text",
-      });
-      compiledTextPrompt = prompt.compile(args);
-    }
-
-    if (compiledChatPrompt) {
-      const result: GetPromptResult = {
-        messages: compiledChatPrompt.map((msg) => ({
-          role: ["ai", "assistant"].includes(msg.role) ? "assistant" : "user",
-          content: {
-            type: "text",
-            text: msg.content,
-          },
-        })),
-      };
-      return result;
-    } else if (compiledTextPrompt) {
-      const result: GetPromptResult = {
-        messages: [
-          {
-            role: "user",
-            content: { type: "text", text: compiledTextPrompt },
-          },
-        ],
-      };
-      return result;
-    } else {
-      throw new Error(`Failed to get prompt for '${promptName}'`);
-    }
-  } catch (error: any) {
-    throw new Error(
-      `Failed to get prompt for '${promptName}': ${error.message}`
-    );
-  }
-}
-
-// Register handlers
-server.server.setRequestHandler(ListPromptsRequestSchema, listPromptsHandler);
-server.server.setRequestHandler(GetPromptRequestSchema, getPromptHandler);
-
-// Tools for compatibility
-server.tool(
-  "get-prompts",
-  "Get prompts that are stored in Langfuse",
-  {
-    cursor: z
-      .string()
-      .optional()
-      .describe("Cursor to paginate through prompts"),
-  },
-  async (args) => {
-    try {
-      const res = await listPromptsHandler({
-        method: "prompts/list",
-        params: {
-          cursor: args.cursor,
-        },
-      });
-
-      const parsedRes: CallToolResult = {
-        content: res.prompts.map((p) => ({
-          type: "text",
-          text: JSON.stringify(p),
-        })),
-      };
-
-      return parsedRes;
-    } catch (error) {
-      return {
-        content: [{ type: "text", text: "Error: " + error }],
-        isError: true,
-      };
-    }
-  }
-);
-
-server.tool(
-  "get-prompt",
-  "Get a prompt that is stored in Langfuse",
-  {
-    name: z
-      .string()
-      .describe(
-        "Name of the prompt to retrieve, use get-prompts to get a list of prompts"
-      ),
-    arguments: z
-      .record(z.string())
-      .optional()
-      .describe(
-        'Arguments with prompt variables to pass to the prompt template, json object, e.g. {"<name>":"<value>"}'
-      ),
-  },
-  async (args, extra) => {
-    try {
-      const res = await getPromptHandler({
-        method: "prompts/get",
-        params: {
-          name: args.name,
-          arguments: args.arguments,
-        },
-      });
-
-      const parsedRes: CallToolResult = {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(res),
-          },
-        ],
-      };
-
-      return parsedRes;
-    } catch (error) {
-      return {
-        content: [{ type: "text", text: "Error: " + error }],
-        isError: true,
-      };
-    }
-  }
-);
-
-async function main() {
+async function startStdio(
+  build: () => ReturnType<typeof createLangfuseMcpServer>,
+  registry: LangfuseProjectRegistry,
+  config: ServerConfig,
+  onClientGone: () => void
+): Promise<Stopper> {
+  const server = build();
+  // When the client closes stdin (or the transport fails) shut down cleanly.
+  server.server.onclose = onClientGone;
+  process.stdout.on("error", () => onClientGone());
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("Langfuse Prompts MCP Server running on stdio");
+  console.error(
+    `[${SERVER_NAME}] v${SERVER_VERSION} running on stdio (projects: ${registry.listProfiles().map((p) => p.name).join(", ")}, readOnly: ${config.readOnly}, selfTrace: ${config.selfTrace})`
+  );
+  return async () => {
+    await server.close();
+  };
+}
+
+async function startHttp(
+  build: () => ReturnType<typeof createLangfuseMcpServer>,
+  registry: LangfuseProjectRegistry,
+  config: ServerConfig
+): Promise<Stopper> {
+  const app = createHttpApp({
+    config,
+    registry,
+    createMcpServer: build,
+    serverName: SERVER_NAME,
+    serverVersion: SERVER_VERSION,
+  });
+  const { port } = await app.listen();
+  console.error(
+    `[${SERVER_NAME}] v${SERVER_VERSION} listening on http://${config.httpHost}:${port}${config.httpPath} ` +
+      `(health: /health, ready: /ready, sessions: ${config.httpSessionMode}, rateLimit: ${config.rateLimitRpm} rpm, ` +
+      `auth: ${config.authToken ? "bearer" : config.oauthIssuer ? "oauth" : "NONE"}, readOnly: ${config.readOnly})`
+  );
+  return () => app.drain(Math.max(0, config.shutdownTimeoutMs - 1000));
+}
+
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const exposureError = checkHttpExposure(config);
+  if (exposureError) {
+    console.error(`[${SERVER_NAME}] ${exposureError}`);
+    process.exit(1);
+  }
+  if (config.transport === "http" && config.allowUnauthenticated && !config.authToken && !config.oauthIssuer) {
+    console.error(
+      `[${SERVER_NAME}] WARNING: serving HTTP on ${config.httpHost} WITHOUT authentication (MCP_ALLOW_UNAUTHENTICATED=true).`
+    );
+  }
+
+  configureGuardrails({
+    upstreamTimeoutMs: config.upstreamTimeoutMs,
+    maxUpstreamResponseBytes: config.maxUpstreamResponseBytes,
+    maxConcurrentUpstream: config.maxUpstreamConcurrency,
+  });
+
+  const registry = new LangfuseProjectRegistry(config);
+  const tracer = new SelfTracer({
+    enabled: config.selfTrace,
+    baseUrl: config.langfuseBaseUrl,
+    publicKey: config.langfusePublicKey,
+    secretKey: config.langfuseSecretKey,
+    serviceName: SERVER_NAME,
+    serviceVersion: SERVER_VERSION,
+    transport: config.transport,
+  });
+  const auditLogger = new GovernanceAuditLogger(
+    config.auditLogPath,
+    config.auditWebhookUrl,
+    config.auditHmacKey
+  );
+  // Dedicated approval key (never derived from MCP_AUTH_TOKEN). Without one,
+  // a random per-process key is used and no out-of-band token can verify.
+  const approvals = new HitlApprovalManager(config.approvalSecret);
+  const build = () => createLangfuseMcpServer(registry, config, tracer, auditLogger, approvals);
+
+  let stopTransport: Stopper = async () => {};
+  let shuttingDown = false;
+
+  const shutdown = async (reason: string, exitCode: number): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.error(`[${SERVER_NAME}] ${reason}: shutting down (deadline ${config.shutdownTimeoutMs} ms)...`);
+    const force = setTimeout(() => {
+      console.error(`[${SERVER_NAME}] Shutdown deadline exceeded; forcing exit.`);
+      process.exit(exitCode || 1);
+    }, config.shutdownTimeoutMs);
+    force.unref();
+    try {
+      await stopTransport();
+      await registry.shutdownAll();
+      await auditLogger.flush();
+    } catch (err) {
+      console.error(`[${SERVER_NAME}] Shutdown error: ${describeForLog(err)}`);
+    } finally {
+      clearTimeout(force);
+      process.exit(exitCode);
+    }
+  };
+
+  installProcessGuards({
+    shutdownDeadlineMs: config.shutdownTimeoutMs,
+    onFatal: async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      await stopTransport();
+      await registry.shutdownAll();
+      await auditLogger.flush();
+    },
+    log: (m) => console.error(`[${SERVER_NAME}] ${m}`),
+  });
+
+  process.on("SIGINT", () => void shutdown("Received SIGINT", 0));
+  process.on("SIGTERM", () => void shutdown("Received SIGTERM", 0));
+
+  stopTransport =
+    config.transport === "http"
+      ? await startHttp(build, registry, config)
+      : await startStdio(build, registry, config, () => void shutdown("Client disconnected", 0));
 }
 
 main().catch((error) => {
-  console.error("Fatal error in main():", error);
+  // Config errors may echo env values; redact before logging.
+  console.error(`[${SERVER_NAME}] Fatal startup error: ${redactSecrets(describeForLog(error))}`);
   process.exit(1);
 });

@@ -1,0 +1,40 @@
+services:
+  mcp-server-langfuse:
+    build: .
+    container_name: mcp-server-langfuse
+    restart: unless-stopped
+    ports:
+      # Published on loopback only; put a TLS reverse proxy in front for remote use.
+      - "127.0.0.1:3080:3080"
+    environment:
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+      LANGFUSE_BASEURL: ${LANGFUSE_BASEURL}
+      LANGFUSE_AI_GATEWAY_PUBLIC_URL: ${LANGFUSE_AI_GATEWAY_PUBLIC_URL:-}
+      LANGFUSE_GATEWAY_KEY: ${LANGFUSE_GATEWAY_KEY:-}
+      LANGFUSE_DEFAULT_LABEL: ${LANGFUSE_DEFAULT_LABEL:-production}
+      LANGFUSE_CACHE_TTL_SECONDS: ${LANGFUSE_CACHE_TTL_SECONDS:-60}
+      LANGFUSE_MAX_CONCURRENCY: ${LANGFUSE_MAX_CONCURRENCY:-5}
+      MCP_TRANSPORT: http
+      MCP_HTTP_HOST: 0.0.0.0
+      MCP_HTTP_PORT: 3080
+      MCP_HTTP_PATH: /mcp
+      # Required: the server refuses to start on 0.0.0.0 without auth.
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?set MCP_AUTH_TOKEN}
+      # Optional: comma-separated Host allowlist when served behind a proxy name.
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      MCP_TOOL_TIMEOUT_MS: ${MCP_TOOL_TIMEOUT_MS:-60000}
+      MCP_UPSTREAM_TIMEOUT_MS: ${MCP_UPSTREAM_TIMEOUT_MS:-30000}
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    # Uncomment with MCP_AUDIT_LOG_PATH=/data/audit.jsonl to persist the audit chain.
+    # volumes:
+    #   - mcp-langfuse-data:/data
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: 0.5
+    stop_grace_period: 15s
