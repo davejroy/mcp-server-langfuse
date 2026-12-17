@@ -36,7 +36,8 @@ import { SelfTracer } from "../src/telemetry.js";
 import { configureOutput, extractVariables, lintPromptTemplate, okResult } from "../src/utils.js";
 
 const TOKEN = "security-review-test-token-0123456789abcdef";
-const APPROVAL_SECRET = "approval-secret-0123456789-0123456789-abcdef";
+// Random per run (also keeps secret scanners quiet).
+const APPROVAL_SECRET = crypto.randomBytes(32).toString("hex");
 const BASE_ENV = {
   LANGFUSE_PUBLIC_KEY: "pk-lf-test",
   LANGFUSE_SECRET_KEY: "sk-lf-test",
