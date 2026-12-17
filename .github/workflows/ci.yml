@@ -73,7 +73,9 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: npm ci --ignore-scripts --omit=dev
+      # npm sbom validates the full lockfile tree even with --omit=dev, so install
+      # everything (scripts off) and let --omit=dev filter the SBOM contents.
+      - run: npm ci --ignore-scripts
       - name: Generate CycloneDX SBOM (production dependencies)
         run: npm sbom --sbom-format=cyclonedx --omit=dev > sbom.cdx.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
