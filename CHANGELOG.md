@@ -6,9 +6,42 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
-### Changed
+## [2.3.0] - 2026-12-17
+
+### BREAKING CHANGES
+- **HTTP mode refuses to start without authentication** on any bind address (loopback included). Set `MCP_AUTH_TOKEN` or `MCP_OAUTH_ISSUER`, or `MCP_ALLOW_UNAUTHENTICATED=true` if a proxy enforces auth.
+- **OAuth mode requires an audience** (`MCP_OAUTH_AUDIENCE`, else `MCP_PUBLIC_URL` + `MCP_HTTP_PATH`). `nbf`/`iat`/`exp` are checked with 60 s skew; a JWK's `alg`/`kty` must match the token. JWKS failures fail closed; `MCP_OAUTH_JWKS_URI` together with `MCP_TRUST_PROXY_JWT` is refused.
+- **`request-write-approval` tool removed.** Approval tokens are now stateless `v1.<claims>.<HMAC-SHA-512>` tokens minted out-of-band with `node build/src/approve.js` and a dedicated `MCP_APPROVAL_SECRET` (falls back to `MCP_HITL_SECRET`; never derived from `MCP_AUTH_TOKEN`). `MCP_REQUIRE_WRITE_APPROVAL=true` without a >= 32-char secret refuses to start. 30 tools are registered (was 31).
+- **`/health` is minimal** (`status`, `server`, `version`, `transport`, `sessionMode`, `uptimeSeconds`). Upstream project names, base URLs and circuit details are no longer disclosed; `/ready` reports counts only.
+- **Stateless HTTP mode answers `GET`/`DELETE /mcp` with `405`** instead of holding an SSE stream open.
+- **`Content-Type` must be exactly `application/json`** (`415` otherwise); `Host` and `Origin` are validated (`403`).
+- **JSON-RPC batches are capped at 20 messages and each message costs a rate-limit token.**
+- **`X-Forwarded-For` is ignored** unless `MCP_TRUST_PROXY=true`.
+- **Tool inputs are length/size-capped** (IDs 512, names 512, labels 128, cursors 4096, comments 8192, free text 200 000, lists 50, JSON 256 000 chars / depth 16); `__proto__`/`constructor`/`prototype` keys are rejected.
+- **Langfuse-sourced read output is wrapped** in `<untrusted-langfuse-data>` delimiters (`MCP_MARK_UNTRUSTED=false` to disable).
+- **Default limits lowered:** HTTP body 1 MiB, upstream response 8 MiB.
+- **Dependencies:** `@modelcontextprotocol/sdk` 1.32.2, `zod` 4.6.7 (schema API changes), `langfuse` 3.39.2, TypeScript 7.0.2, `@types/node` 24. Node >= 22.20; the Docker image runs Node 24 (OpenSSL 3.5.x).
+
+### Added
+- Crash guardrails: process-level `unhandledRejection`/`uncaughtException` handlers, every tool/prompt/resource handler wrapped (errors become redacted `isError` results; no more `[object Response]`), per-tool timeout (`MCP_TOOL_TIMEOUT_MS`) that aborts upstream fetches via `AbortSignal`, bounded upstream fetch (`MCP_UPSTREAM_TIMEOUT_MS`, `MCP_MAX_UPSTREAM_RESPONSE_BYTES`, `MCP_MAX_UPSTREAM_CONCURRENCY`), bounded pagination (`MCP_MAX_PAGES`, `MCP_MAX_ROWS`; stalls on repeated cursors / empty pages), result size cap applied to every tool, HTTP body cap and server timeouts, in-flight cap, stateful session cap with idle eviction (`MCP_HTTP_SESSION_MODE=stateful`), rate-limiter bucket pruning, circuit breaker that counts only 5xx/408/429/network/timeouts with a single HALF_OPEN probe, `SIGTERM` drain with hard deadline, `/ready` endpoint, `--max-old-space-size` in the image.
+- Security: DNS-rebinding `Host`/`Origin` checks (`MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS`), security headers (CSP, nosniff, frame-deny, no-store, HSTS on https public URLs), linear-time prompt template lint (ReDoS fix), URL-encoding of path parameters passed to the generated SDK, IPv4-mapped IPv6 / IMDSv6 SSRF denylist entries, configurable protected labels (`MCP_PROTECTED_LABELS`; `LANGFUSE_DEFAULT_LABEL` always protected), MCP tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), throttled `security_event` log lines for rejected auth and rate limiting.
+- Audit: optional `MCP_AUDIT_HMAC_KEY` (HMAC-SHA-512 MAC per entry, `verifyAuditChain(entries, { hmacKey })`), `X-Audit-Signature: sha512=<hex>` on webhook deliveries with a 5 s timeout, `actor` (hashed client key / JWT `sub`) bound into the entry hash, prompts/list, prompts/get and resource reads audited, asynchronous ordered writes flushed on shutdown, write failures counted and surfaced by `audit-cnsa2-posture`, which now computes every status (runtime OpenSSL, keyed chain, approval gate, webhook signing, sink health).
+- CI: SHA-pinned actions, least-privilege permissions, blocking `npm audit`, gitleaks, semgrep (SARIF), trivy fs/image, zizmor, CodeQL, CycloneDX SBOM, container smoke test, signed (cosign keyless) image with provenance/SBOM on tags; Dependabot for npm, actions and Docker.
+- Docker: multi-stage digest-pinned `node:24-alpine`, `npm ci --omit=dev --ignore-scripts`, npm/corepack removed, non-root, read-only-rootfs friendly, `HEALTHCHECK` on `/health`, OCI labels; compose adds `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, pids/memory limits and requires `MCP_AUTH_TOKEN`.
+
+### Fixed
+- Malformed `Host` header no longer crashes the process (C1).
+- `metricsDaily`, `scoreGet` and chat prompt message types updated for langfuse 3.39.
+- Security advisories resolved by the dependency upgrade: GHSA-345p-7cg4-v4c7, GHSA-w48q-cv73-mx4w, GHSA-8r9q-7v3j-jr4g, GHSA-46jr-4wx8-v453, GHSA-rvq5-wwqv-78pq, GHSA-f897-62hf-6gxq, GHSA-6prh-2h8m-c8cw, GHSA-mrhx-c7xc-m3w5.
+
+### Upgrade notes
+- Existing Docker deployments that already set `MCP_AUTH_TOKEN` keep working unchanged (bind `0.0.0.0` with a token is allowed; any `Host` is accepted on a `0.0.0.0` bind unless `MCP_ALLOWED_HOSTS` is set).
+- If a reverse proxy sets `X-Forwarded-For`, set `MCP_TRUST_PROXY=true` to keep per-client rate limiting.
+- Health checks should keep using `/health`; use `/ready` for load-balancer readiness.
+
+### Changed (2.3.0, SHA-512 migration)
 - **Audit hash chain now uses SHA-512 (`src/governance.ts`):** New `GovernanceAuditLogger` entries are hashed with SHA-512 and record `"alg": "sha512"`. The argument digest field is renamed from `argsHashSha384` to `argsHash`. The house standard is SHA-512 wherever possible.
-- **HITL approval tokens now use HMAC-SHA-512** with a 512-bit derived key. Tokens are in-memory and single-use, so no migration is needed.
+- **HITL approval tokens now use HMAC-SHA-512** with a 512-bit derived key (see the BREAKING CHANGES above for the out-of-band minting flow).
 
 ### Added
 - **`verifyAuditChain` / `verifyAuditLogFile`:** These verify mixed legacy SHA-384 and SHA-512 chains, and reject a SHA-512 to SHA-384 downgrade.

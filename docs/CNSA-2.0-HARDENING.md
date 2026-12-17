@@ -15,8 +15,9 @@ This guide maps the NSA **Commercial National Security Algorithm Suite 2.0 (CNSA
 ## What Is Implemented Directly in `mcp-server-langfuse`
 
 1. **SHA-512 Hash-Chained Audit Trail (`src/governance.ts`):** Every MCP tool call logged to `MCP_AUDIT_LOG_PATH` hashes arguments and chains `prevHash -> entryHash` using **SHA-512** (CNSA 2.0 compliant). Each entry records `"alg": "sha512"`, and the algorithm is bound into the hashed data. See [Audit chain migration](#audit-chain-migration-sha-384---sha-512).
-2. **HMAC-SHA-512 HITL Approval Nonces (`src/governance.ts`):** High-risk write approval tokens use a 512-bit key and **HMAC-SHA-512**.
-3. **256-bit+ Token & TLS Posture Audit (`audit-cnsa2-posture` tool):** Verifies `MCP_AUTH_TOKEN` entropy (>= 256 bits), HTTPS enforcement on `LANGFUSE_BASEURL` and `LANGFUSE_AI_GATEWAY_PUBLIC_URL`, audit chain activation, and JWKS cryptographic verification.
+2. **Keyed audit chain (optional, `MCP_AUDIT_HMAC_KEY`):** each entry also carries `mac = HMAC-SHA-512(key, entryHash)`, so someone who can write the log file cannot recompute a valid history without the key. Verify with `verifyAuditLogFile(path, { hmacKey })`. Webhook deliveries carry `X-Audit-Signature: sha512=<HMAC-SHA-512 of the body>`. Entries with an `actor` use the `v3` canonical form (actor bound into the hash); entries without one keep the `v2` form, so existing chains verify unchanged.
+3. **HMAC-SHA-512 HITL approval tokens (`src/governance.ts`, `src/approve.ts`):** stateless `v1.<claims>.<HMAC-SHA-512>` tokens keyed by a SHA-512-derived 512-bit key from `MCP_APPROVAL_SECRET`, minted only out-of-band by a human (`node build/src/approve.js`), single-use, max TTL 1 h. See `docs/SECURITY-GUARDRAILS.md`.
+4. **Posture audit (`audit-cnsa2-posture` tool):** computes each status at call time: runtime OpenSSL >= 3.5, keyed audit chain and write-failure count, approval gate, webhook signing, upstream HTTPS, `MCP_AUTH_TOKEN` length (>= 256 bits) and JWKS verification.
 
 ## Audit Chain Migration (SHA-384 -> SHA-512)
 

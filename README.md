@@ -20,22 +20,73 @@ To re-run the verification checks at any time (works with `.env` or `infisical r
 ./scripts/smoke-test.sh
 ```
 
-## Tool Catalog (16 Tools + Native MCP Prompts)
+## Tool Catalog (30 Tools + Native MCP Prompts + Resources)
 
 | Category | Tools / Capabilities | Purpose |
 | --- | --- | --- |
 | **Native MCP Prompts** | `prompts/list`, `prompts/get` | Cached, concurrency-bounded prompt discovery & variable compilation |
-| **Prompt Lifecycle** | `get-prompts`, `get-prompt`, `create-prompt`, `promote-prompt-label` | Filter by label/tag, inspect model `config` + lint warnings, create versions, promote/rollback labels |
-| **Observability** | `list-traces`, `get-trace`, `list-observations`, `list-sessions`, `get-session`, `get-daily-metrics` | Bounded-window trace/span/generation inspection, multi-turn sessions, daily cost & token metrics |
-| **Evaluations** | `create-score`, `list-scores`, `list-score-configs` | Attach `NUMERIC`/`CATEGORICAL`/`BOOLEAN` scores and inspect ScoreConfig schemas |
-| **Datasets** | `list-datasets`, `list-dataset-runs`, `promote-trace-to-dataset` | Turn production traces into regression test dataset items linked via `sourceTraceId` |
-| **Self-Hosted Ops** | `check-ai-gateway`, `audit-langfuse-health` | Verify self-hosted AI Gateway TLS/models and audit Langfuse config & telemetry hygiene |
+| **Resources** | `langfuse://health`, `langfuse://prompts/{name}/{label}`, `langfuse://traces/{traceId}`, `langfuse://datasets/{name}` | Read-only context (honours `MCP_ENABLED_TOOLS`, audited) |
+| **Projects** | `list-projects` | Multi-project / environment profiles |
+| **Prompt Lifecycle** | `get-prompts`, `get-prompt`, `create-prompt`, `promote-prompt-label`, `diff-prompt-versions` | Filter by label/tag, inspect model `config` + lint warnings, create versions, promote/rollback labels |
+| **Skills** | `list-skills`, `get-skill` | Progressive discovery of versioned skills stored as prompts |
+| **Observability** | `list-traces`, `get-trace`, `list-observations`, `list-sessions`, `get-session`, `get-daily-metrics`, `trace-agent-handoffs` | Bounded-window trace/span/generation inspection, sessions, daily cost & token metrics |
+| **Evaluations** | `create-score`, `list-scores`, `list-score-configs`, `audit-evaluator-drift` | Scores, ScoreConfig schemas, evaluator drift |
+| **Datasets** | `list-datasets`, `list-dataset-runs`, `promote-trace-to-dataset`, `run-dataset-experiment` | Regression datasets from production traces, experiment runs |
+| **Self-Hosted Ops** | `check-ai-gateway`, `audit-langfuse-health` | AI Gateway TLS/models and Langfuse config hygiene |
+| **Agent Governance** | `detect-agent-anomalies`, `analyze-reasoning-efficiency`, `forecast-spend-burn-rate`, `scan-traces-for-policy-violations`, `audit-cnsa2-posture` | Loop/cost anomalies, policy scans, deployment crypto posture |
+
+Write tools (`create-prompt`, `promote-prompt-label`, `create-score`, `promote-trace-to-dataset`, `run-dataset-experiment`) carry MCP `destructiveHint`/`idempotentHint` annotations, are removed by `MCP_READ_ONLY=true`, and can be gated behind a human approval token (see below). Read tools are annotated `readOnlyHint: true`.
+
+## Security & Robustness Guardrails (v2.3)
+
+Full details: [`docs/SECURITY-GUARDRAILS.md`](docs/SECURITY-GUARDRAILS.md).
+
+- **HTTP refuses to start without authentication** (`MCP_AUTH_TOKEN` or `MCP_OAUTH_ISSUER`) on any bind address, unless `MCP_ALLOW_UNAUTHENTICATED=true` (for a proxy that enforces auth itself).
+- **DNS-rebinding / CSRF protection:** `Host` and `Origin` are validated (`MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS`); `Content-Type` must be exactly `application/json`.
+- **Limits everywhere:** body size, JSON depth/keys, batch size (20, each message rate-limited), per-tool timeout with cancellation of upstream requests, upstream response size and concurrency, pagination pages/rows, session count + idle eviction, in-flight requests, server header/request/keep-alive timeouts.
+- **Crash safety:** every tool/prompt/resource handler is wrapped (errors become redacted `isError` results), process-level `unhandledRejection`/`uncaughtException` guards, `SIGTERM` drain with a hard deadline, `/health` (liveness, minimal) vs `/ready` (readiness).
+- **Untrusted content:** Langfuse-sourced output is wrapped in `<untrusted-langfuse-data>` delimiters (`MCP_MARK_UNTRUSTED`), secrets are redacted, sizes capped.
+- **Human-in-the-loop writes:** with `MCP_REQUIRE_WRITE_APPROVAL=true`, write tools need a single-use HMAC-SHA-512 token that only a human can mint, out-of-band, with `MCP_APPROVAL_SECRET`:
+  ```bash
+  docker exec -it mcp-server-langfuse node build/src/approve.js \
+    --action promote-prompt-label --target 'default:my-prompt:v4->production'
+  ```
+- **Tamper-evident audit:** SHA-512 hash chain (legacy SHA-384 logs still verify), optional `MCP_AUDIT_HMAC_KEY` MAC per entry and signed webhook deliveries (`X-Audit-Signature: sha512=<hex>`), actor recorded per entry.
+
+### Guardrail environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MCP_ALLOW_UNAUTHENTICATED` | `false` | Allow HTTP without `MCP_AUTH_TOKEN`/OAuth (only behind an authenticating proxy) |
+| `MCP_ALLOWED_HOSTS` | loopback names on a loopback bind; any on `0.0.0.0` | Comma list of accepted `Host` names |
+| `MCP_ALLOWED_ORIGINS` | `MCP_CORS_ORIGIN` | Comma list of accepted browser `Origin`s |
+| `MCP_TRUST_PROXY` | `false` | Use `X-Forwarded-For` for rate-limit keys (only behind a proxy that overwrites it) |
+| `MCP_TOOL_TIMEOUT_MS` | `60000` | Per-tool deadline (upstream requests are aborted) |
+| `MCP_UPSTREAM_TIMEOUT_MS` | `30000` | Per-request upstream timeout |
+| `MCP_MAX_UPSTREAM_RESPONSE_BYTES` | `8388608` | Upstream response body cap |
+| `MCP_MAX_UPSTREAM_CONCURRENCY` | `32` | Process-wide concurrent outbound requests |
+| `MCP_MAX_PAGES` / `MCP_MAX_ROWS` | `50` / `5000` | Pagination bounds |
+| `MCP_MAX_RESPONSE_CHARS` / `MCP_REDACT_SECRETS` | `64000` / `true` | Output size cap and redaction for every tool |
+| `MCP_MARK_UNTRUSTED` | `true` | Wrap Langfuse data in untrusted-data delimiters |
+| `MCP_HTTP_MAX_BODY_BYTES` | `1048576` | Request body cap |
+| `MCP_HTTP_HEADERS_TIMEOUT_MS` / `MCP_HTTP_REQUEST_TIMEOUT_MS` / `MCP_HTTP_KEEPALIVE_TIMEOUT_MS` | `15000` / `60000` / `5000` | Node HTTP server timeouts |
+| `MCP_HTTP_MAX_INFLIGHT` | `64` | Concurrent MCP requests before `503` |
+| `MCP_HTTP_SESSION_MODE` | `stateless` | `stateless` or `stateful` (SSE + sessions) |
+| `MCP_HTTP_MAX_SESSIONS` / `MCP_HTTP_SESSION_IDLE_MS` | `100` / `900000` | Stateful session cap and idle eviction |
+| `MCP_SHUTDOWN_TIMEOUT_MS` | `10000` | Hard deadline for graceful drain |
+| `MCP_REQUIRE_WRITE_APPROVAL` | `false` | Require an out-of-band approval token for write tools |
+| `MCP_APPROVAL_SECRET` | – | Key for approval tokens (>= 32 chars, distinct from `MCP_AUTH_TOKEN`) |
+| `MCP_PROTECTED_LABELS` | – | Extra labels guarded like `production` (the `LANGFUSE_DEFAULT_LABEL` is always protected) |
+| `MCP_AUDIT_HMAC_KEY` | – | MAC key for audit entries and webhook signatures |
+| `MCP_OAUTH_AUDIENCE` | `MCP_PUBLIC_URL` + `MCP_HTTP_PATH` | Required audience in OAuth mode |
 
 ## Build & Test
 
+Requires Node.js >= 22.20 (Node 24 recommended: it ships OpenSSL 3.5.x).
+
 ```bash
-npm install
-npm run build
+npm ci --ignore-scripts
+npm run typecheck
 npm test
 ```
 
