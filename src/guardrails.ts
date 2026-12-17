@@ -101,7 +101,6 @@ export async function runWithTimeout<T>(
       controller.abort(err);
       reject(err);
     }, timeoutMs);
-    timer.unref?.();
   });
 
   try {
