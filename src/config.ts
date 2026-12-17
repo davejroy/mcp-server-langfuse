@@ -84,6 +84,79 @@ export interface ServerConfig {
   circuitBreakerThreshold: number;
   /** Cooldown window in milliseconds before half-opening the circuit breaker. */
   circuitBreakerCooldownMs: number;
+
+  // --- v2.3 crash / resource guardrails -----------------------------------
+  /** Hard execution budget per MCP tool call (ms). */
+  toolTimeoutMs: number;
+  /** Timeout for each upstream HTTP request to Langfuse / the AI Gateway (ms). */
+  upstreamTimeoutMs: number;
+  /** Maximum upstream response body size before it is discarded (bytes). */
+  maxUpstreamResponseBytes: number;
+  /** Maximum pages followed by a single cursor-paginated read. */
+  maxPages: number;
+  /** Maximum rows collected by a single paginated read. */
+  maxRows: number;
+  /** Maximum HTTP request body size (bytes). */
+  httpMaxBodyBytes: number;
+  /** Node http.Server headersTimeout (ms). */
+  httpHeadersTimeoutMs: number;
+  /** Node http.Server requestTimeout (ms): time to receive the whole request. */
+  httpRequestTimeoutMs: number;
+  /** Node http.Server keepAliveTimeout (ms). */
+  httpKeepAliveTimeoutMs: number;
+  /** Maximum concurrently processed MCP HTTP requests (503 beyond). */
+  httpMaxInflight: number;
+  /** "stateless" (default; new server per request) or "stateful" (Mcp-Session-Id). */
+  httpSessionMode: "stateless" | "stateful";
+  /** Maximum concurrent MCP sessions in stateful mode. */
+  httpMaxSessions: number;
+  /** Idle time after which a stateful session is evicted (ms). */
+  httpSessionIdleMs: number;
+  /** Allowed Host header values (DNS-rebinding protection). Empty = default policy. */
+  allowedHosts: string[];
+  /** Allowed Origin header values. Requests with any other Origin are rejected. */
+  allowedOrigins: string[];
+  /** Escape hatch: allow HTTP mode on a non-loopback bind without any auth. */
+  allowUnauthenticatedNonLoopback: boolean;
+  /** When true, write tools require a single-use HITL approval token. */
+  requireWriteApproval: boolean;
+  /** Graceful shutdown deadline before a forced exit (ms). */
+  shutdownTimeoutMs: number;
+}
+
+/** True when `host` is a loopback bind address or name. */
+export function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return (
+    h === "localhost" ||
+    h === "::1" ||
+    h === "0:0:0:0:0:0:0:1" ||
+    /^127(?:\.\d{1,3}){3}$/.test(h)
+  );
+}
+
+function parseList(raw: string | undefined): string[] {
+  if (!raw?.trim()) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function boundedInt(
+  raw: string | undefined,
+  fallback: number,
+  name: string,
+  min: number,
+  max: number
+): number {
+  const v = parsePositiveInt(raw, fallback, name);
+  if (v < min || v > max) {
+    throw new Error(
+      `Invalid environment variable ${name}=${v}: expected an integer between ${min} and ${max}.`
+    );
+  }
+  return v;
 }
 
 function parsePositiveInt(
@@ -294,5 +367,61 @@ export function loadConfig(
         "MCP_CIRCUIT_BREAKER_COOLDOWN_MS"
       )
     ),
+    toolTimeoutMs: boundedInt(env.MCP_TOOL_TIMEOUT_MS, 60_000, "MCP_TOOL_TIMEOUT_MS", 1000, 900_000),
+    upstreamTimeoutMs: boundedInt(env.MCP_UPSTREAM_TIMEOUT_MS, 30_000, "MCP_UPSTREAM_TIMEOUT_MS", 500, 600_000),
+    maxUpstreamResponseBytes: boundedInt(
+      env.MCP_MAX_UPSTREAM_RESPONSE_BYTES,
+      16 * 1024 * 1024,
+      "MCP_MAX_UPSTREAM_RESPONSE_BYTES",
+      64 * 1024,
+      256 * 1024 * 1024
+    ),
+    maxPages: boundedInt(env.MCP_MAX_PAGES, 50, "MCP_MAX_PAGES", 1, 1000),
+    maxRows: boundedInt(env.MCP_MAX_ROWS, 5000, "MCP_MAX_ROWS", 1, 100_000),
+    httpMaxBodyBytes: boundedInt(
+      env.MCP_HTTP_MAX_BODY_BYTES,
+      2 * 1024 * 1024,
+      "MCP_HTTP_MAX_BODY_BYTES",
+      1024,
+      64 * 1024 * 1024
+    ),
+    httpHeadersTimeoutMs: boundedInt(env.MCP_HTTP_HEADERS_TIMEOUT_MS, 15_000, "MCP_HTTP_HEADERS_TIMEOUT_MS", 1000, 300_000),
+    httpRequestTimeoutMs: boundedInt(env.MCP_HTTP_REQUEST_TIMEOUT_MS, 60_000, "MCP_HTTP_REQUEST_TIMEOUT_MS", 1000, 900_000),
+    httpKeepAliveTimeoutMs: boundedInt(env.MCP_HTTP_KEEPALIVE_TIMEOUT_MS, 5_000, "MCP_HTTP_KEEPALIVE_TIMEOUT_MS", 1000, 300_000),
+    httpMaxInflight: boundedInt(env.MCP_HTTP_MAX_INFLIGHT, 64, "MCP_HTTP_MAX_INFLIGHT", 1, 10_000),
+    httpSessionMode: parseSessionMode(env.MCP_HTTP_SESSION_MODE),
+    httpMaxSessions: boundedInt(env.MCP_HTTP_MAX_SESSIONS, 100, "MCP_HTTP_MAX_SESSIONS", 1, 10_000),
+    httpSessionIdleMs: boundedInt(env.MCP_HTTP_SESSION_IDLE_MS, 15 * 60_000, "MCP_HTTP_SESSION_IDLE_MS", 10_000, 24 * 3_600_000),
+    allowedHosts: parseList(env.MCP_ALLOWED_HOSTS).map((h) => h.toLowerCase()),
+    allowedOrigins: parseList(env.MCP_ALLOWED_ORIGINS ?? env.MCP_CORS_ORIGIN),
+    allowUnauthenticatedNonLoopback: parseBoolean(env.MCP_ALLOW_UNAUTHENTICATED_NONLOOPBACK, false),
+    requireWriteApproval: parseBoolean(env.MCP_REQUIRE_WRITE_APPROVAL, false),
+    shutdownTimeoutMs: boundedInt(env.MCP_SHUTDOWN_TIMEOUT_MS, 10_000, "MCP_SHUTDOWN_TIMEOUT_MS", 500, 120_000),
   };
+}
+
+function parseSessionMode(raw: string | undefined): "stateless" | "stateful" {
+  const v = (raw ?? "stateless").trim().toLowerCase();
+  if (v !== "stateless" && v !== "stateful") {
+    throw new Error(
+      `Invalid MCP_HTTP_SESSION_MODE "${v}": must be "stateless" or "stateful".`
+    );
+  }
+  return v;
+}
+
+/**
+ * Refuses to expose the HTTP transport on a non-loopback interface without
+ * authentication (static bearer token or OAuth issuer), unless explicitly
+ * overridden. Returns an error message, or null when the config is safe.
+ */
+export function checkHttpExposure(config: ServerConfig): string | null {
+  if (config.transport !== "http") return null;
+  if (isLoopbackHost(config.httpHost)) return null;
+  if (config.authToken || config.oauthIssuer) return null;
+  if (config.allowUnauthenticatedNonLoopback) return null;
+  return (
+    `Refusing to start: MCP_HTTP_HOST=${config.httpHost} is not loopback and neither MCP_AUTH_TOKEN nor MCP_OAUTH_ISSUER is set. ` +
+    `Set MCP_AUTH_TOKEN (e.g. \`openssl rand -hex 32\`), bind to 127.0.0.1, or set MCP_ALLOW_UNAUTHENTICATED_NONLOOPBACK=true if an upstream proxy enforces auth.`
+  );
 }

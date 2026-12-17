@@ -132,27 +132,58 @@ export function errorResult(context: string, error: unknown): CallToolResult {
 }
 
 /**
- * Synchronous best-effort error description for tool results. A raw fetch
- * `Response` thrown by the Langfuse SDK is rendered as its HTTP status and
- * URL path (its body cannot be read synchronously) instead of
- * `[object Response]`.
+ * Synchronous best-effort error description for tool results. Never yields
+ * `[object Response]` / `[object Object]`:
+ * - a raw fetch `Response` thrown by the Langfuse SDK is rendered as its HTTP
+ *   status, URL path and (when the SDK attached it as `.error`) the parsed
+ *   error body; the body stream itself cannot be read synchronously;
+ * - `Error`s use their message (plus `cause` message when present);
+ * - plain objects are JSON-serialized (bounded).
  */
 export function describeErrorSync(error: unknown): string {
-  if (error instanceof Error) return error.message;
+  if (error instanceof Error) {
+    const cause = (error as { cause?: unknown }).cause;
+    const causeMsg =
+      cause instanceof Error && cause.message && !error.message.includes(cause.message)
+        ? ` (cause: ${cause.message})`
+        : "";
+    return `${error.message || error.name}${causeMsg}`;
+  }
   if (
     typeof error === "object" &&
     error !== null &&
     typeof (error as { status?: unknown }).status === "number" &&
     "headers" in (error as object)
   ) {
-    const res = error as { status: number; statusText?: string; url?: string };
+    const res = error as {
+      status: number;
+      statusText?: string;
+      url?: string;
+      error?: unknown;
+    };
     const path = res.url ? res.url.split("?")[0] : "";
     const hint =
       res.status === 404
         ? " (endpoint not found; on Langfuse v4 the legacy v1 read APIs are removed)"
         : "";
-    return `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}${path ? ` from ${path}` : ""}${hint}`;
+    let body = "";
+    if (res.error !== undefined && res.error !== null) {
+      body = `: ${safeStringify(res.error).slice(0, 300)}`;
+    }
+    return `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}${path ? ` from ${path}` : ""}${hint}${body}`;
   }
   if (typeof error === "string") return error;
+  if (typeof error === "object" && error !== null) {
+    return safeStringify(error).slice(0, 1000);
+  }
   return String(error ?? "Unknown error");
+}
+
+function safeStringify(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return "[unserializable]";
+  }
 }

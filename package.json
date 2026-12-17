@@ -1,6 +1,6 @@
 {
   "name": "mcp-server-langfuse",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Model Context Protocol (MCP) server for Langfuse prompt management, observability, evaluation, AI Gateway checks, and dataset automation across Claude, Claude Code, Codex, and ChatGPT.",
   "main": "build/src/index.js",
   "type": "module",
@@ -24,13 +24,13 @@
     "CONTRIBUTING.md"
   ],
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.11.4",
-    "langfuse": "3.35.2",
-    "zod": "3.24.2"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "langfuse": "3.39.2",
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^22.13.4",
-    "typescript": "^5.7.3"
+    "@types/node": "24.19.5",
+    "typescript": "7.0.2"
   },
   "repository": {
     "type": "git",
@@ -48,9 +48,5 @@
     "chatgpt"
   ],
   "author": "marcklingen",
-  "license": "MIT",
-  "overrides": {
-    "zod": "3.24.2",
-    "zod-to-json-schema": "3.24.5"
-  }
+  "license": "MIT"
 }

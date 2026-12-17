@@ -1,0 +1,503 @@
+/**
+ * Hardened Streamable HTTP front end for the MCP server.
+ *
+ * Request pipeline (every step answers with a JSON error and never throws):
+ *   security headers -> drain check -> Host / Origin validation (DNS-rebinding
+ *   protection) -> CORS preflight -> /health, /ready, /.well-known ->
+ *   method check -> auth (bearer, constant time / OAuth JWKS) -> per-client
+ *   rate limit -> in-flight cap -> bounded JSON body (size, content type,
+ *   depth / prototype-pollution keys, batch length) -> MCP transport.
+ *
+ * Sessions: "stateless" (default) builds a fresh McpServer + transport per
+ * request, so no state is shared between clients. "stateful" keeps
+ * Mcp-Session-Id sessions in a bounded, idle-evicting SessionManager, each
+ * bound to the principal that created it.
+ */
+
+import { randomUUID } from "node:crypto";
+import http from "node:http";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import {
+  buildProtectedResourceMetadata,
+  buildWwwAuthenticateHeader,
+  verifyHttpAuth,
+  type HttpAuthConfig,
+} from "./auth.js";
+import { isLoopbackHost, type ServerConfig } from "./config.js";
+import { assertSafeJsonValue, describeForLog, UnsafeInputError } from "./guardrails.js";
+import type { LangfuseProjectRegistry } from "./langfuse-client.js";
+import { TokenBucketRateLimiter } from "./resilience.js";
+import { SessionManager } from "./sessions.js";
+
+/** Max JSON-RPC messages in one batch (matches SDK MAX_BATCH_SIZE). */
+export const MAX_BATCH_SIZE = 100;
+
+export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Cache-Control": "no-store",
+  "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+  "Cross-Origin-Resource-Policy": "same-origin",
+  "Cross-Origin-Opener-Policy": "same-origin",
+  "Permissions-Policy": "()",
+};
+
+export interface HttpAppDeps {
+  config: ServerConfig;
+  registry: Pick<LangfuseProjectRegistry, "listProfiles" | "anyCircuitOpen">;
+  /** Builds a fresh, fully-registered McpServer. */
+  createMcpServer: () => McpServer;
+  serverName: string;
+  serverVersion: string;
+  log?: (message: string) => void;
+}
+
+interface SessionEntry {
+  transport: StreamableHTTPServerTransport;
+  server: McpServer;
+  close(): Promise<void>;
+}
+
+export interface HttpApp {
+  server: http.Server;
+  sessions: SessionManager<SessionEntry>;
+  rateLimiter: TokenBucketRateLimiter;
+  /** Currently processed POST requests. */
+  inflight(): number;
+  listen(): Promise<{ port: number }>;
+  /** Stops accepting, waits for in-flight requests up to `deadlineMs`, closes. */
+  drain(deadlineMs: number): Promise<void>;
+}
+
+/** Strips the port from a Host header value (handles [IPv6]:port). */
+export function hostnameOf(hostHeader: string): string {
+  const h = hostHeader.trim().toLowerCase();
+  if (h.startsWith("[")) {
+    const end = h.indexOf("]");
+    return end > 0 ? h.slice(1, end) : h;
+  }
+  const colon = h.lastIndexOf(":");
+  return colon > -1 && h.indexOf(":") === colon ? h.slice(0, colon) : h;
+}
+
+/**
+ * Host header policy (DNS-rebinding protection):
+ * - MCP_ALLOWED_HOSTS set: the Host (with or without port) must be listed;
+ * - otherwise, loopback bind: the Host must be a loopback name/address;
+ * - otherwise (e.g. 0.0.0.0 in a container behind a proxy): any Host, since
+ *   authentication is mandatory on non-loopback binds.
+ */
+export function isHostAllowed(
+  hostHeader: string | undefined,
+  config: Pick<ServerConfig, "allowedHosts" | "httpHost">
+): boolean {
+  if (!hostHeader) return false;
+  const full = hostHeader.trim().toLowerCase();
+  const name = hostnameOf(full);
+  if (config.allowedHosts.length > 0) {
+    return config.allowedHosts.includes(full) || config.allowedHosts.includes(name);
+  }
+  if (isLoopbackHost(config.httpHost)) return isLoopbackHost(name);
+  return true;
+}
+
+/**
+ * Origin policy: requests without an Origin (CLI / server-side MCP clients)
+ * pass. Browser requests must come from an allowlisted origin, or from a
+ * loopback origin when the server itself is bound to loopback.
+ */
+export function isOriginAllowed(
+  origin: string | undefined,
+  config: Pick<ServerConfig, "allowedOrigins" | "httpHost">
+): boolean {
+  if (origin === undefined) return true;
+  if (config.allowedOrigins.includes(origin)) return true;
+  if (isLoopbackHost(config.httpHost)) {
+    try {
+      const u = new URL(origin);
+      return (u.protocol === "http:" || u.protocol === "https:") && isLoopbackHost(u.hostname);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+class HttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly rpcCode = -32600
+  ) {
+    super(message);
+  }
+}
+
+/** Reads and parses a JSON body with a hard byte cap. */
+export async function readJsonBody(
+  req: http.IncomingMessage,
+  maxBytes: number
+): Promise<unknown> {
+  const declared = Number(req.headers["content-length"] ?? "NaN");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new HttpError(413, `Request body exceeds ${maxBytes} bytes.`);
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new HttpError(413, `Request body exceeds ${maxBytes} bytes.`);
+    }
+    chunks.push(buf);
+  }
+  if (total === 0) throw new HttpError(400, "Empty request body.", -32700);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new HttpError(400, "Parse error: invalid JSON.", -32700);
+  }
+  try {
+    assertSafeJsonValue(parsed, { maxDepth: 64, maxKeys: 50_000, maxArrayLength: 50_000 });
+  } catch (err) {
+    throw new HttpError(400, err instanceof UnsafeInputError ? err.message : "Invalid input.");
+  }
+  if (Array.isArray(parsed) && parsed.length > MAX_BATCH_SIZE) {
+    throw new HttpError(400, `Batch must not exceed ${MAX_BATCH_SIZE} messages.`);
+  }
+  return parsed;
+}
+
+function sendJson(
+  res: http.ServerResponse,
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {}
+): void {
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  res.writeHead(status, { "Content-Type": "application/json", ...headers });
+  res.end(JSON.stringify(body));
+}
+
+function rpcError(status: number, code: number, message: string) {
+  return { jsonrpc: "2.0", error: { code, message }, id: null };
+}
+
+export function createHttpApp(deps: HttpAppDeps): HttpApp {
+  const { config, registry } = deps;
+  const log = deps.log ?? ((m: string) => console.error(m));
+  const rateLimiter = new TokenBucketRateLimiter(config.rateLimitRpm);
+  const sessions = new SessionManager<SessionEntry>(
+    config.httpMaxSessions,
+    config.httpSessionIdleMs
+  );
+  const authConfig: HttpAuthConfig = {
+    authToken: config.authToken,
+    oauthIssuer: config.oauthIssuer,
+    oauthJwksUri: config.oauthJwksUri,
+    oauthAudience: config.oauthAudience,
+    publicUrl: config.publicUrl,
+    httpPath: config.httpPath,
+    trustProxyJwt: config.trustProxyJwt,
+  };
+  const hsts = config.publicUrl?.startsWith("https://")
+    ? { "Strict-Transport-Security": "max-age=31536000; includeSubDomains" }
+    : {};
+  const startedAt = Date.now();
+  let inflight = 0;
+  let draining = false;
+
+  async function handleMcp(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    clientKey: string
+  ): Promise<void> {
+    const method = req.method ?? "";
+    const sessionHeader = req.headers["mcp-session-id"];
+    const sessionId = typeof sessionHeader === "string" ? sessionHeader : undefined;
+
+    if (config.httpSessionMode === "stateless") {
+      if (method !== "POST") {
+        // GET would open a never-ending standalone SSE stream per request and
+        // DELETE has no session to end: both are meaningless when stateless.
+        sendJson(res, 405, rpcError(405, -32000, "Method not allowed in stateless mode."), {
+          Allow: "POST",
+        });
+        return;
+      }
+      const body = await readJsonBody(req, config.httpMaxBodyBytes);
+      const mcpServer = deps.createMcpServer();
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        maxRequestBodySize: config.httpMaxBodyBytes,
+      });
+      res.on("close", () => {
+        void transport.close().catch(() => {});
+        void mcpServer.close().catch(() => {});
+      });
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, body);
+      return;
+    }
+
+    // ---- stateful mode ----
+    if (sessionId) {
+      if (sessionId.length > 256) {
+        sendJson(res, 400, rpcError(400, -32600, "Invalid session id."));
+        return;
+      }
+      const entry = sessions.get(sessionId, clientKey);
+      if (entry === undefined || entry === "forbidden") {
+        sendJson(res, 404, rpcError(404, -32001, "Session not found."));
+        return;
+      }
+      const body = method === "POST" ? await readJsonBody(req, config.httpMaxBodyBytes) : undefined;
+      await entry.transport.handleRequest(req, res, body);
+      return;
+    }
+
+    if (method !== "POST") {
+      sendJson(res, 400, rpcError(400, -32000, "Mcp-Session-Id header required."));
+      return;
+    }
+    const body = await readJsonBody(req, config.httpMaxBodyBytes);
+    const isInit = Array.isArray(body) ? body.some(isInitializeRequest) : isInitializeRequest(body);
+    if (!isInit) {
+      sendJson(res, 400, rpcError(400, -32000, "No valid session: send initialize first."));
+      return;
+    }
+    if (!sessions.tryReserve()) {
+      sendJson(res, 503, rpcError(503, -32000, "Too many active sessions; retry later."), {
+        "Retry-After": "5",
+      });
+      return;
+    }
+    let reserved = true;
+    try {
+      const mcpServer = deps.createMcpServer();
+      const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
+        maxRequestBodySize: config.httpMaxBodyBytes,
+        onsessioninitialized: (id) => {
+          reserved = false;
+          sessions.add(id, clientKey, {
+            transport,
+            server: mcpServer,
+            close: async () => {
+              await transport.close().catch(() => {});
+              await mcpServer.close().catch(() => {});
+            },
+          });
+        },
+      });
+      transport.onclose = () => {
+        if (transport.sessionId) sessions.forget(transport.sessionId);
+      };
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, body);
+    } finally {
+      if (reserved) sessions.release();
+    }
+  }
+
+  async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    for (const [k, v] of Object.entries({ ...SECURITY_HEADERS, ...hsts })) res.setHeader(k, v);
+
+    if (draining) {
+      sendJson(res, 503, { error: "Server is shutting down" }, { Connection: "close", "Retry-After": "5" });
+      return;
+    }
+
+    if (!isHostAllowed(req.headers.host, config)) {
+      sendJson(res, 403, { error: "Forbidden: Host not allowed" });
+      return;
+    }
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    if (!isOriginAllowed(origin, config)) {
+      sendJson(res, 403, { error: "Forbidden: Origin not allowed" });
+      return;
+    }
+    if (origin) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID"
+      );
+      res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate");
+    }
+    if (req.method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const pathname = (req.url ?? "/").split("?")[0];
+
+    if (pathname === "/health" && (req.method === "GET" || req.method === "HEAD")) {
+      // Liveness: the event loop is responsive. Deliberately no upstream calls.
+      sendJson(res, 200, {
+        status: "ok",
+        server: deps.serverName,
+        version: deps.serverVersion,
+        transport: "streamable-http",
+        sessionMode: config.httpSessionMode,
+        uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
+      });
+      return;
+    }
+
+    if (pathname === "/ready" && (req.method === "GET" || req.method === "HEAD")) {
+      // Readiness: not draining and at least one upstream circuit not OPEN.
+      const profiles = registry.listProfiles();
+      const allOpen = profiles.length > 0 && profiles.every((p) => p.circuitState === "OPEN");
+      const saturated = inflight >= config.httpMaxInflight;
+      const ready = !allOpen && !saturated;
+      sendJson(res, ready ? 200 : 503, {
+        status: ready ? "ready" : "not-ready",
+        circuits: profiles.map((p) => ({ project: p.name, state: p.circuitState })),
+        inflight,
+        maxInflight: config.httpMaxInflight,
+        sessions: sessions.size,
+      });
+      return;
+    }
+
+    if (pathname === "/.well-known/oauth-protected-resource" && req.method === "GET") {
+      const metadata = buildProtectedResourceMetadata(authConfig);
+      if (!metadata) {
+        sendJson(res, 404, { error: "OAuth 2.1 issuer not configured" });
+        return;
+      }
+      sendJson(res, 200, metadata);
+      return;
+    }
+
+    if (pathname !== config.httpPath) {
+      sendJson(res, 404, { error: "Not found" });
+      return;
+    }
+
+    if (req.method !== "POST" && req.method !== "GET" && req.method !== "DELETE") {
+      sendJson(res, 405, { error: "Method not allowed" }, { Allow: "GET, POST, DELETE, OPTIONS" });
+      return;
+    }
+
+    const auth = await verifyHttpAuth(req, authConfig);
+    if (!auth.authorized) {
+      sendJson(res, 401, { error: "Unauthorized" }, {
+        "WWW-Authenticate": buildWwwAuthenticateHeader(authConfig),
+      });
+      return;
+    }
+
+    const decision = rateLimiter.consume(auth.clientKey);
+    res.setHeader("X-RateLimit-Remaining", String(decision.remaining));
+    if (!decision.allowed) {
+      sendJson(
+        res,
+        429,
+        { error: "Too Many Requests", retryAfterSeconds: decision.retryAfterSeconds },
+        { "Retry-After": String(decision.retryAfterSeconds) }
+      );
+      return;
+    }
+
+    if (req.method === "POST" && req.headers["content-type"] !== undefined) {
+      const ct = String(req.headers["content-type"]).toLowerCase();
+      if (!ct.startsWith("application/json")) {
+        sendJson(res, 415, rpcError(415, -32000, "Content-Type must be application/json."));
+        return;
+      }
+    }
+
+    const counted = req.method === "POST";
+    if (counted) {
+      if (inflight >= config.httpMaxInflight) {
+        sendJson(res, 503, rpcError(503, -32000, "Server busy; retry later."), { "Retry-After": "1" });
+        return;
+      }
+      inflight += 1;
+      let released = false;
+      const release = () => {
+        if (!released) {
+          released = true;
+          inflight -= 1;
+        }
+      };
+      res.on("close", release);
+      res.on("finish", release);
+    }
+
+    await handleMcp(req, res, auth.clientKey);
+  }
+
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch((error: unknown) => {
+      if (error instanceof HttpError) {
+        sendJson(res, error.status, rpcError(error.status, error.rpcCode, error.message), {
+          Connection: "close",
+        });
+        if (error.status === 413) req.resume();
+        return;
+      }
+      log(`[${deps.serverName}] HTTP request error: ${describeForLog(error)}`);
+      // Never reflect internal error details to the client.
+      sendJson(res, 500, rpcError(500, -32603, "Internal server error"));
+    });
+  });
+
+  // Slowloris / resource-exhaustion limits.
+  server.headersTimeout = Math.min(config.httpHeadersTimeoutMs, config.httpRequestTimeoutMs);
+  server.requestTimeout = config.httpRequestTimeoutMs;
+  server.keepAliveTimeout = config.httpKeepAliveTimeoutMs;
+  server.maxHeadersCount = 100;
+  server.on("clientError", (_err, socket) => {
+    if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+    else socket.destroy();
+  });
+
+  const sweepTimer = setInterval(
+    () => sessions.sweep(),
+    Math.min(60_000, Math.max(1_000, Math.floor(config.httpSessionIdleMs / 2)))
+  );
+  sweepTimer.unref();
+  server.on("close", () => clearInterval(sweepTimer));
+
+  return {
+    server,
+    sessions,
+    rateLimiter,
+    inflight: () => inflight,
+    listen: () =>
+      new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(config.httpPort, config.httpHost, () => {
+          server.off("error", reject);
+          const addr = server.address();
+          resolve({ port: typeof addr === "object" && addr ? addr.port : config.httpPort });
+        });
+      }),
+    drain: async (deadlineMs: number) => {
+      draining = true;
+      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+      server.closeIdleConnections();
+      const deadline = Date.now() + deadlineMs;
+      while (inflight > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      await sessions.closeAll();
+      server.closeAllConnections();
+      await Promise.race([closed, new Promise((r) => setTimeout(r, 1000))]);
+    },
+  };
+}

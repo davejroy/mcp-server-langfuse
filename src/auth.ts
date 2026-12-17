@@ -5,6 +5,7 @@
 
 import crypto from "node:crypto";
 import type http from "node:http";
+import { boundedFetch } from "./guardrails.js";
 import { isBlockedMetadataHost } from "./security.js";
 
 export interface HttpAuthConfig {
@@ -111,7 +112,7 @@ async function fetchJwks(jwksUri: string): Promise<JwkEntry[]> {
   if (cached && Date.now() - cached.fetchedAtMs < JWKS_CACHE_TTL_MS) {
     return cached.keys;
   }
-  const res = await fetch(jwksUri, { headers: { Accept: "application/json" } });
+  const res = await boundedFetch(jwksUri, { headers: { Accept: "application/json" } });
   if (!res.ok) {
     throw new Error(`Failed to fetch JWKS (${res.status})`);
   }

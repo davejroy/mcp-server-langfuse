@@ -9,6 +9,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { boundedFetch } from "./guardrails.js";
 import { isBlockedMetadataHost, redactSecrets } from "./security.js";
 
 /**
@@ -47,6 +48,8 @@ export interface ApprovalRecord {
 export class HitlApprovalManager {
   private readonly signingKey: Buffer;
   private readonly pending = new Map<string, ApprovalRecord>();
+  /** Hard cap on outstanding tokens so issuing cannot grow memory unbounded. */
+  static readonly MAX_PENDING = 1000;
 
   constructor(secretSeed?: string) {
     // Derive a 512-bit signing key using SHA-512 (house standard)
@@ -58,6 +61,12 @@ export class HitlApprovalManager {
     approvalToken: string;
     expiresAt: string;
   } {
+    this.prune();
+    if (this.pending.size >= HitlApprovalManager.MAX_PENDING) {
+      // Drop the oldest outstanding token (Map preserves insertion order).
+      const oldest = this.pending.keys().next().value;
+      if (oldest !== undefined) this.pending.delete(oldest);
+    }
     const expiresAtMs = Date.now() + ttlSeconds * 1000;
     const nonce = crypto.randomBytes(32).toString("hex");
     const payload = `${action}|${target}|${expiresAtMs}|${nonce}`;
@@ -71,6 +80,18 @@ export class HitlApprovalManager {
       approvalToken: token,
       expiresAt: new Date(expiresAtMs).toISOString(),
     };
+  }
+
+  /** Number of outstanding (unconsumed) tokens. */
+  get pendingCount(): number {
+    return this.pending.size;
+  }
+
+  /** Removes expired tokens. */
+  prune(nowMs = Date.now()): void {
+    for (const [token, rec] of this.pending) {
+      if (nowMs > rec.expiresAtMs) this.pending.delete(token);
+    }
   }
 
   consume(token: string, expectedAction: string, expectedTarget: string): boolean {
@@ -361,11 +382,13 @@ export class GovernanceAuditLogger {
     }
 
     if (this.webhookUrl) {
-      void fetch(this.webhookUrl, {
+      void boundedFetch(this.webhookUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(entry),
-      }).catch(() => {});
+      })
+        .then((r) => r.body?.cancel())
+        .catch(() => {});
     }
   }
 

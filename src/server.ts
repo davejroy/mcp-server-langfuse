@@ -3,13 +3,16 @@ import {
   ResourceTemplate,
 } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
-  ListPromptsRequestSchema,
-  ListPromptsRequest,
-  ListPromptsResult,
+  ErrorCode,
   GetPromptRequestSchema,
-  GetPromptRequest,
-  GetPromptResult,
-  CallToolResult,
+  ListPromptsRequestSchema,
+  McpError,
+  type CallToolResult,
+  type GetPromptRequest,
+  type GetPromptResult,
+  type ListPromptsRequest,
+  type ListPromptsResult,
+  type ToolAnnotations,
 } from "@modelcontextprotocol/sdk/types.js";
 import { ChatPromptClient, TextPromptClient } from "langfuse";
 import { z, type ZodRawShape } from "zod";
@@ -23,7 +26,14 @@ import {
 import type { ServerConfig } from "./config.js";
 import { describeError, type LangfuseProjectRegistry } from "./langfuse-client.js";
 import type { SelfTracer } from "./telemetry.js";
-import { isBlockedMetadataHost } from "./security.js";
+import {
+  assertSafeJsonValue,
+  boundedFetch,
+  capToolResultSize,
+  runWithTimeout,
+} from "./guardrails.js";
+import { isBlockedMetadataHost, redactSecrets, serializeSafePayload } from "./security.js";
+import { INPUT_LIMITS, safeJson, safeRecord, stringList, timestamp } from "./schemas.js";
 import {
   analyzeAgentAnomalies,
   analyzeReasoningEfficiency,
@@ -51,6 +61,7 @@ import {
   type ObservationRow,
 } from "./v4-read.js";
 import {
+  describeErrorSync,
   errorResult,
   extractVariables,
   lintPromptTemplate,
@@ -60,9 +71,25 @@ import {
 } from "./utils.js";
 
 export const SERVER_NAME = "mcp-server-langfuse";
-export const SERVER_VERSION = "2.2.0";
+export const SERVER_VERSION = "2.3.0";
 
 type ToolAccess = "read" | "write";
+
+interface ToolOptions<A> {
+  title?: string;
+  /** Write tools: does the call overwrite / relabel existing state? (default true) */
+  destructive?: boolean;
+  /** Write tools: is repeating the call with the same args a no-op? (default false) */
+  idempotent?: boolean;
+  /** Does the tool reach an external system (Langfuse / gateway)? (default true) */
+  openWorld?: boolean;
+  /** HITL approval target derived from the arguments (write tools). */
+  approvalTarget?: (args: A) => string;
+  /** Human-readable description of the approval target format. */
+  approvalTargetDoc?: string;
+  /** Multiplies MCP_TOOL_TIMEOUT_MS for intrinsically long tools. */
+  timeoutMultiplier?: number;
+}
 
 /**
  * Default lookback for single-trace/session lookups. Langfuse v4 observation
@@ -99,15 +126,27 @@ export function createLangfuseMcpServer(
   );
 
   /**
-   * Registers a tool only if permitted by `MCP_READ_ONLY` and `MCP_ENABLED_TOOLS`,
-   * automatically wrapping execution in OpenTelemetry self-tracing.
+   * Registers a tool only if permitted by `MCP_READ_ONLY` and `MCP_ENABLED_TOOLS`.
+   *
+   * Every handler is wrapped so that one bad call can never crash or wedge
+   * the server:
+   * - arguments are zod-validated by the SDK (length-capped schemas) and then
+   *   re-checked for depth / size / prototype-pollution keys;
+   * - write tools pass the HITL approval gate when MCP_REQUIRE_WRITE_APPROVAL
+   *   is on (single-use HMAC-SHA-512 token bound to tool + target);
+   * - execution has a hard deadline (MCP_TOOL_TIMEOUT_MS) whose AbortSignal
+   *   cancels every upstream fetch the tool started (also on client cancel);
+   * - thrown errors and rejected fetches become redacted `isError` results;
+   * - the result text is capped at MCP_MAX_RESPONSE_CHARS with a marker;
+   * - the call is self-traced (optional) and written to the audit chain.
    */
   function registerTool<T extends ZodRawShape>(
     name: string,
     access: ToolAccess,
     description: string,
     schema: T,
-    handler: (args: z.infer<z.ZodObject<T>>) => Promise<CallToolResult>
+    handler: (args: z.infer<z.ZodObject<T>>) => Promise<CallToolResult>,
+    opts: ToolOptions<z.infer<z.ZodObject<T>>> = {}
   ): void {
     if (config.readOnly && access === "write") {
       return;
@@ -115,14 +154,92 @@ export function createLangfuseMcpServer(
     if (config.enabledTools && !config.enabledTools.has(name)) {
       return;
     }
-    server.tool(name, description, schema, (async (args: z.infer<z.ZodObject<T>>) => {
-      const projectName =
-        typeof (args as Record<string, unknown>).project === "string"
-          ? ((args as Record<string, unknown>).project as string)
-          : registry.defaultProjectName;
-      const startedAt = Date.now();
-      return tracer.traceTool(name, projectName, async () => {
-        const result = await handler(args as z.infer<z.ZodObject<T>>);
+    const gated = access === "write" && config.requireWriteApproval;
+    const inputSchema = gated
+      ? {
+          ...schema,
+          approvalToken: z
+            .string()
+            .max(512)
+            .optional()
+            .describe(
+              "Single-use HITL approval token from request-write-approval (action = this tool name, target as documented). Required when MCP_REQUIRE_WRITE_APPROVAL=true."
+            ),
+        }
+      : schema;
+    const annotations: ToolAnnotations =
+      access === "read"
+        ? {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: opts.openWorld ?? true,
+          }
+        : {
+            readOnlyHint: false,
+            destructiveHint: opts.destructive ?? true,
+            idempotentHint: opts.idempotent ?? false,
+            openWorldHint: opts.openWorld ?? true,
+          };
+
+    server.registerTool(
+      name,
+      {
+        title: opts.title,
+        description:
+          gated && opts.approvalTarget
+            ? `${description} Requires approvalToken (action '${name}', target ${opts.approvalTargetDoc ?? "see docs"}).`
+            : description,
+        inputSchema,
+        annotations,
+      },
+      (async (rawArgs: Record<string, unknown>, extra: { signal?: AbortSignal }) => {
+        const { approvalToken, ...rest } = (rawArgs ?? {}) as Record<string, unknown>;
+        const args = rest as z.infer<z.ZodObject<T>>;
+        const projectName =
+          typeof (args as Record<string, unknown>).project === "string"
+            ? ((args as Record<string, unknown>).project as string)
+            : registry.defaultProjectName;
+        const startedAt = Date.now();
+        let result: CallToolResult;
+        try {
+          assertSafeJsonValue(rawArgs, {
+            maxDepth: 24,
+            maxStringLength: INPUT_LIMITS.text,
+          });
+          if (gated) {
+            const target = opts.approvalTarget ? opts.approvalTarget(args) : projectName;
+            if (
+              typeof approvalToken !== "string" ||
+              !approvals.consume(approvalToken, name, target)
+            ) {
+              result = errorResult(
+                "Write blocked by HITL approval gate",
+                `MCP_REQUIRE_WRITE_APPROVAL is on. Obtain a token via request-write-approval with action='${name}' and target='${target}', have a human approve it, then retry with approvalToken.`
+              );
+              auditLogger.record({
+                tool: name,
+                project: projectName,
+                transport: config.transport,
+                args,
+                outcome: "error",
+                durationMs: Date.now() - startedAt,
+              });
+              return result;
+            }
+          }
+          result = await tracer.traceTool(name, projectName, () =>
+            runWithTimeout(
+              name,
+              config.toolTimeoutMs * (opts.timeoutMultiplier ?? 1),
+              () => handler(args),
+              extra?.signal
+            )
+          );
+        } catch (error) {
+          result = errorResult(`Tool '${name}' failed`, error);
+        }
+        result = capToolResultSize(result, config.maxResponseChars);
         auditLogger.record({
           tool: name,
           project: projectName,
@@ -132,8 +249,34 @@ export function createLangfuseMcpServer(
           durationMs: Date.now() - startedAt,
         });
         return result;
-      });
-    }) as never);
+      }) as never
+    );
+  }
+
+  /** Converts any error into a redacted MCP protocol error (prompts/resources). */
+  function toMcpError(context: string, error: unknown): McpError {
+    if (error instanceof McpError) return error;
+    return new McpError(
+      ErrorCode.InternalError,
+      `${context}: ${redactSecrets(describeErrorSync(error)).slice(0, 1000)}`
+    );
+  }
+
+  /** Runs a prompt/resource handler with the tool deadline and error redaction. */
+  async function guarded<R>(label: string, fn: () => Promise<R>): Promise<R> {
+    try {
+      return await runWithTimeout(label, config.toolTimeoutMs, () => fn());
+    } catch (error) {
+      throw toMcpError(`${label} failed`, error);
+    }
+  }
+
+  /** Serializes resource payloads with redaction and the response size cap. */
+  function resourceText(payload: unknown): string {
+    return serializeSafePayload(payload, {
+      redact: config.redactSecrets,
+      maxChars: config.maxResponseChars,
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -278,21 +421,32 @@ export function createLangfuseMcpServer(
   }
 
   server.server.setRequestHandler(ListPromptsRequestSchema, (req) =>
-    listPromptsHandler(req)
+    guarded("prompts/list", () => listPromptsHandler(req))
   );
-  server.server.setRequestHandler(GetPromptRequestSchema, async (req) => {
-    const { mcpResult } = await getPromptHandler(req);
-    return mcpResult;
-  });
+  server.server.setRequestHandler(GetPromptRequestSchema, (req) =>
+    guarded("prompts/get", async () => {
+      if (req.params.name.length > INPUT_LIMITS.name) {
+        throw new McpError(ErrorCode.InvalidParams, "Prompt name too long.");
+      }
+      assertSafeJsonValue(req.params.arguments ?? {}, {
+        maxKeys: 200,
+        maxDepth: 2,
+        maxStringLength: INPUT_LIMITS.text,
+      });
+      const { mcpResult } = await getPromptHandler(req);
+      return mcpResult;
+    })
+  );
 
   // ---------------------------------------------------------------------------
   // MCP Native Resources & Resource Templates (langfuse:// URIs)
   // ---------------------------------------------------------------------------
 
-  server.resource(
+  server.registerResource(
     "langfuse-health",
     "langfuse://health",
-    async (uri) => {
+    { mimeType: "application/json", description: "Langfuse health, configured profiles and circuit state." },
+    (uri) => guarded("resource langfuse://health", async () => {
       const ctx = registry.get();
       const health = await ctx.breaker.execute(() =>
         ctx.client.api.healthHealth()
@@ -302,31 +456,28 @@ export function createLangfuseMcpServer(
           {
             uri: uri.href,
             mimeType: "application/json",
-            text: JSON.stringify(
-              {
-                baseUrl: ctx.profile.baseUrl,
-                health,
-                profiles: registry.listProfiles(),
-                readOnly: config.readOnly,
-                apiVersion: config.apiVersion,
-              },
-              null,
-              2
-            ),
+            text: resourceText({
+              baseUrl: ctx.profile.baseUrl,
+              health,
+              profiles: registry.listProfiles(),
+              readOnly: config.readOnly,
+              apiVersion: config.apiVersion,
+            }),
           },
         ],
       };
-    }
+    })
   );
 
-  server.resource(
+  server.registerResource(
     "langfuse-prompt",
     new ResourceTemplate("langfuse://prompts/{name}/{label}", {
       list: undefined,
     }),
-    async (uri, variables) => {
-      const name = String(variables.name);
-      const label = String(variables.label || config.defaultPromptLabel);
+    { mimeType: "application/json", description: "A compiled Langfuse prompt by name and label." },
+    (uri, variables) => guarded("resource langfuse://prompts", async () => {
+      const name = String(variables.name).slice(0, INPUT_LIMITS.name);
+      const label = String(variables.label || config.defaultPromptLabel).slice(0, INPUT_LIMITS.label);
       const { mcpResult, metadata } = await getPromptHandler(
         { method: "prompts/get", params: { name } },
         { label }
@@ -336,19 +487,20 @@ export function createLangfuseMcpServer(
           {
             uri: uri.href,
             mimeType: "application/json",
-            text: JSON.stringify({ metadata, ...mcpResult }, null, 2),
+            text: resourceText({ metadata, ...mcpResult }),
           },
         ],
       };
-    }
+    })
   );
 
-  server.resource(
+  server.registerResource(
     "langfuse-trace",
     new ResourceTemplate("langfuse://traces/{traceId}", { list: undefined }),
-    async (uri, variables) => {
+    { mimeType: "application/json", description: "A Langfuse trace (untrusted telemetry data)." },
+    (uri, variables) => guarded("resource langfuse://traces", async () => {
       const ctx = registry.get();
-      const traceId = String(variables.traceId);
+      const traceId = String(variables.traceId).slice(0, INPUT_LIMITS.id);
       const { trace } = await fetchTrace(
         registry,
         ctx,
@@ -360,19 +512,20 @@ export function createLangfuseMcpServer(
           {
             uri: uri.href,
             mimeType: "application/json",
-            text: JSON.stringify(trace, null, 2),
+            text: resourceText(trace),
           },
         ],
       };
-    }
+    })
   );
 
-  server.resource(
+  server.registerResource(
     "langfuse-dataset",
     new ResourceTemplate("langfuse://datasets/{name}", { list: undefined }),
-    async (uri, variables) => {
+    { mimeType: "application/json", description: "A Langfuse dataset by name." },
+    (uri, variables) => guarded("resource langfuse://datasets", async () => {
       const ctx = registry.get();
-      const name = String(variables.name);
+      const name = String(variables.name).slice(0, INPUT_LIMITS.name);
       const dataset = await ctx.breaker.execute(() =>
         ctx.client.api.datasetsGet(name)
       );
@@ -381,11 +534,11 @@ export function createLangfuseMcpServer(
           {
             uri: uri.href,
             mimeType: "application/json",
-            text: JSON.stringify(dataset, null, 2),
+            text: resourceText(dataset),
           },
         ],
       };
-    }
+    })
   );
 
   // ---------------------------------------------------------------------------
@@ -403,7 +556,8 @@ export function createLangfuseMcpServer(
         readOnlyMode: config.readOnly,
         apiVersionMode: config.apiVersion,
         profiles: registry.listProfiles(),
-      })
+      }),
+    { title: "List Langfuse projects", openWorld: false }
   );
 
   // ---------------------------------------------------------------------------
@@ -415,16 +569,16 @@ export function createLangfuseMcpServer(
     "read",
     "List prompts stored in Langfuse with optional label, tag, name, project, and pagination filters.",
     {
-      project: z.string().optional().describe("Optional Langfuse project profile name."),
-      cursor: z.string().optional().describe("Pagination cursor (page number string)."),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Optional Langfuse project profile name."),
+      cursor: z.string().max(INPUT_LIMITS.cursor).optional().describe("Pagination cursor (page number string)."),
       label: z
-        .string()
+        .string().max(INPUT_LIMITS.label)
         .optional()
         .describe(
           `Filter by prompt label (defaults to '${config.defaultPromptLabel}'; pass empty string for all).`
         ),
-      tag: z.string().optional().describe("Filter prompts by tag."),
-      name: z.string().optional().describe("Filter prompts by exact name."),
+      tag: z.string().max(INPUT_LIMITS.name).optional().describe("Filter prompts by tag."),
+      name: z.string().max(INPUT_LIMITS.name).optional().describe("Filter prompts by exact name."),
     },
     async (args) => {
       try {
@@ -449,11 +603,11 @@ export function createLangfuseMcpServer(
     "read",
     "Fetch and compile a Langfuse prompt by name, optionally specifying label, version, project, and template variables.",
     {
-      project: z.string().optional().describe("Optional Langfuse project profile name."),
-      name: z.string().describe("Exact name of the prompt in Langfuse."),
-      label: z.string().optional().describe("Prompt label (e.g. 'production', 'staging', 'latest')."),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Optional Langfuse project profile name."),
+      name: z.string().max(INPUT_LIMITS.name).describe("Exact name of the prompt in Langfuse."),
+      label: z.string().max(INPUT_LIMITS.label).optional().describe("Prompt label (e.g. 'production', 'staging', 'latest')."),
       version: z.coerce.number().int().positive().optional().describe("Specific numeric prompt version."),
-      arguments: z.record(z.string()).optional().describe("Template variables as key-value pairs."),
+      arguments: z.record(z.string().max(256), z.string().max(INPUT_LIMITS.text)).optional().describe("Template variables as key-value pairs."),
     },
     async (args) => {
       try {
@@ -476,23 +630,24 @@ export function createLangfuseMcpServer(
     "write",
     "Create a new versioned text or chat prompt in Langfuse with optional labels, tags, model config, and commit message.",
     {
-      project: z.string().optional().describe("Optional Langfuse project profile name."),
-      name: z.string().min(1).describe("Prompt name."),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Optional Langfuse project profile name."),
+      name: z.string().max(INPUT_LIMITS.name).min(1).describe("Prompt name."),
       type: z.enum(["text", "chat"]).describe("Prompt format: 'text' or 'chat'."),
-      textPrompt: z.string().optional().describe("Prompt body when type is 'text'."),
+      textPrompt: z.string().max(INPUT_LIMITS.text).optional().describe("Prompt body when type is 'text'."),
       chatPrompt: z
         .array(
           z.object({
-            role: z.string(),
-            content: z.string(),
+            role: z.string().min(1).max(64),
+            content: z.string().max(INPUT_LIMITS.text),
           })
         )
+        .max(INPUT_LIMITS.chatMessages)
         .optional()
         .describe("Ordered message array when type is 'chat'."),
-      labels: z.array(z.string()).optional(),
-      tags: z.array(z.string()).optional(),
-      config: z.record(z.unknown()).optional(),
-      commitMessage: z.string().optional(),
+      labels: stringList(INPUT_LIMITS.label).optional(),
+      tags: stringList().optional(),
+      config: safeRecord().optional(),
+      commitMessage: z.string().max(INPUT_LIMITS.comment).optional(),
     },
     async (args) => {
       try {
@@ -539,7 +694,11 @@ export function createLangfuseMcpServer(
           ctx.client.api.promptsCreate({
             type: "chat",
             name: args.name,
-            prompt: args.chatPrompt!,
+            prompt: args.chatPrompt!.map((m) => ({
+              type: "chatmessage" as const,
+              role: m.role,
+              content: m.content,
+            })),
             labels: args.labels,
             tags: args.tags,
             config: args.config,
@@ -550,6 +709,12 @@ export function createLangfuseMcpServer(
       } catch (error) {
         return errorResult(`Failed to create prompt '${args.name}'`, error);
       }
+    },
+    {
+      title: "Create prompt version",
+      destructive: true,
+      approvalTarget: (a) => `${a.project ?? registry.defaultProjectName}:${a.name}`,
+      approvalTargetDoc: "'<project>:<promptName>'",
     }
   );
 
@@ -558,10 +723,10 @@ export function createLangfuseMcpServer(
     "write",
     "Promote or rollback a specific Langfuse prompt version by assigning labels (e.g. 'production', 'staging') without a code deploy.",
     {
-      project: z.string().optional().describe("Optional Langfuse project profile name."),
-      name: z.string().min(1).describe("Prompt name."),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Optional Langfuse project profile name."),
+      name: z.string().max(INPUT_LIMITS.name).min(1).describe("Prompt name."),
       version: z.coerce.number().int().positive().describe("Target version number."),
-      newLabels: z.array(z.string().min(1)).min(1).describe("Labels to assign."),
+      newLabels: stringList(INPUT_LIMITS.label).min(1).describe("Labels to assign."),
     },
     async (args) => {
       try {
@@ -590,6 +755,14 @@ export function createLangfuseMcpServer(
           error
         );
       }
+    },
+    {
+      title: "Promote prompt label",
+      destructive: true,
+      idempotent: true,
+      approvalTarget: (a) =>
+        `${a.project ?? registry.defaultProjectName}:${a.name}:v${a.version}->${[...a.newLabels].sort().join(",")}`,
+      approvalTargetDoc: "'<project>:<promptName>:v<version>-><sorted,labels>'",
     }
   );
 
@@ -598,9 +771,9 @@ export function createLangfuseMcpServer(
     "read",
     "List versioned agent skills stored in Langfuse (filtered by the 'skill' tag or custom skillTag) for progressive disclosure.",
     {
-      project: z.string().optional().describe("Optional Langfuse project profile name."),
-      label: z.string().optional().describe("Skill label (defaults to configured default label)."),
-      skillTag: z.string().default("skill").describe("Tag identifying skill entries (default 'skill')."),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Optional Langfuse project profile name."),
+      label: z.string().max(INPUT_LIMITS.label).optional().describe("Skill label (defaults to configured default label)."),
+      skillTag: z.string().max(INPUT_LIMITS.name).default("skill").describe("Tag identifying skill entries (default 'skill')."),
       page: z.coerce.number().int().min(1).default(1),
     },
     async (args) => {
@@ -637,9 +810,9 @@ export function createLangfuseMcpServer(
     "read",
     "Load a specific versioned agent skill (SKILL.md instructions and config metadata) from Langfuse.",
     {
-      project: z.string().optional().describe("Optional Langfuse project profile name."),
-      name: z.string().min(1).describe("Skill name in Langfuse."),
-      label: z.string().optional().describe("Skill label (defaults to configured default label)."),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Optional Langfuse project profile name."),
+      name: z.string().max(INPUT_LIMITS.name).min(1).describe("Skill name in Langfuse."),
+      label: z.string().max(INPUT_LIMITS.label).optional().describe("Skill label (defaults to configured default label)."),
       version: z.coerce.number().int().positive().optional().describe("Specific numeric skill version."),
     },
     async (args) => {
@@ -678,15 +851,15 @@ export function createLangfuseMcpServer(
     "read",
     "Query Langfuse traces within a bounded time window (defaults to last 24h) filtered by name, userId, sessionId, or tags. On Langfuse v4 traces are reconstructed from root observations (Observations API v2) with per-trace cost; pass the returned cursor to page.",
     {
-      project: z.string().optional(),
-      fromTimestamp: z.string().optional(),
-      toTimestamp: z.string().optional(),
-      name: z.string().optional(),
-      userId: z.string().optional(),
-      sessionId: z.string().optional(),
-      tags: z.array(z.string()).optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      fromTimestamp: timestamp().optional(),
+      toTimestamp: timestamp().optional(),
+      name: z.string().max(INPUT_LIMITS.name).optional(),
+      userId: z.string().max(INPUT_LIMITS.id).optional(),
+      sessionId: z.string().max(INPUT_LIMITS.id).optional(),
+      tags: stringList().optional(),
       limit: z.coerce.number().int().min(1).max(100).default(20),
-      cursor: z.string().optional().describe("Langfuse v4 pagination cursor from a previous call."),
+      cursor: z.string().max(INPUT_LIMITS.cursor).optional().describe("Langfuse v4 pagination cursor from a previous call."),
       page: z.coerce.number().int().min(1).default(1).describe("Legacy (Langfuse v3) page number."),
     },
     async (args) => {
@@ -765,10 +938,10 @@ export function createLangfuseMcpServer(
     "read",
     "Retrieve full details of a single Langfuse trace by ID, including nested observations, latency, and cost. On Langfuse v4 the trace is rebuilt from its observations (default lookback 30 days; widen with fromTimestamp/toTimestamp).",
     {
-      project: z.string().optional(),
-      traceId: z.string().min(1).describe("Langfuse trace ID."),
-      fromTimestamp: z.string().optional(),
-      toTimestamp: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      traceId: z.string().max(INPUT_LIMITS.id).min(1).describe("Langfuse trace ID."),
+      fromTimestamp: timestamp().optional(),
+      toTimestamp: timestamp().optional(),
     },
     async (args) => {
       try {
@@ -799,19 +972,21 @@ export function createLangfuseMcpServer(
     "read",
     "Query Langfuse observations (GENERATION, SPAN, EVENT) using v2 Observations API on Langfuse v4 with automatic v1 fallback on v3.",
     {
-      project: z.string().optional(),
-      fromStartTime: z.string().optional(),
-      toStartTime: z.string().optional(),
-      traceId: z.string().optional(),
-      name: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      fromStartTime: timestamp().optional(),
+      toStartTime: timestamp().optional(),
+      traceId: z.string().max(INPUT_LIMITS.id).optional(),
+      name: z.string().max(INPUT_LIMITS.name).optional(),
       type: z.enum(["GENERATION", "SPAN", "EVENT"]).optional(),
       level: z.enum(["DEBUG", "DEFAULT", "WARNING", "ERROR"]).optional(),
       fields: z
         .string()
+        .max(256)
+        .regex(/^[A-Za-z0-9_, ]*$/, "comma-separated field group names")
         .optional()
         .describe("v2 field groups, e.g. 'core,basic,usage,io' (default 'core,basic')."),
       limit: z.coerce.number().int().min(1).max(100).default(25),
-      cursor: z.string().optional().describe("Langfuse v4 pagination cursor from a previous call."),
+      cursor: z.string().max(INPUT_LIMITS.cursor).optional().describe("Langfuse v4 pagination cursor from a previous call."),
       page: z.coerce.number().int().min(1).default(1).describe("Legacy (Langfuse v3) page number."),
     },
     async (args) => {
@@ -871,9 +1046,9 @@ export function createLangfuseMcpServer(
     "read",
     "List multi-turn agent or workflow sessions in Langfuse within a bounded time window (default 7 days). On Langfuse v4 sessions are aggregated from root observations (Observations API v2), sorted by most recent activity.",
     {
-      project: z.string().optional(),
-      fromTimestamp: z.string().optional(),
-      toTimestamp: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      fromTimestamp: timestamp().optional(),
+      toTimestamp: timestamp().optional(),
       limit: z.coerce.number().int().min(1).max(100).default(20),
       maxScanRows: z.coerce.number()
         .int()
@@ -935,10 +1110,10 @@ export function createLangfuseMcpServer(
     "read",
     "Fetch a specific Langfuse session and its associated traces by session ID (default lookback 30 days; widen with fromTimestamp/toTimestamp).",
     {
-      project: z.string().optional(),
-      sessionId: z.string().min(1),
-      fromTimestamp: z.string().optional(),
-      toTimestamp: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      sessionId: z.string().max(INPUT_LIMITS.id).min(1),
+      fromTimestamp: timestamp().optional(),
+      toTimestamp: timestamp().optional(),
     },
     async (args) => {
       try {
@@ -974,12 +1149,12 @@ export function createLangfuseMcpServer(
     "read",
     "Retrieve aggregated daily cost, token usage, trace counts, and model breakdown (tries Metrics API v2 on Langfuse v4 with automatic v1 daily metrics fallback).",
     {
-      project: z.string().optional(),
-      fromTimestamp: z.string().optional(),
-      toTimestamp: z.string().optional(),
-      traceName: z.string().optional(),
-      userId: z.string().optional(),
-      tags: z.array(z.string()).optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      fromTimestamp: timestamp().optional(),
+      toTimestamp: timestamp().optional(),
+      traceName: z.string().max(INPUT_LIMITS.name).optional(),
+      userId: z.string().max(INPUT_LIMITS.id).optional(),
+      tags: stringList().optional(),
       limit: z.coerce.number().int().min(1).max(100).default(30),
       page: z.coerce.number().int().min(1).default(1),
     },
@@ -1001,7 +1176,7 @@ export function createLangfuseMcpServer(
           ctx,
           `/api/public/v2/metrics?query=${encodeURIComponent(v2Query)}`,
           () =>
-            ctx.client.api.metricsDaily({
+            registry.legacyGet<Record<string, unknown>>(ctx, "/api/public/metrics/daily", {
               fromTimestamp: range.fromTimestamp,
               toTimestamp: range.toTimestamp,
               traceName: args.traceName,
@@ -1033,15 +1208,15 @@ export function createLangfuseMcpServer(
     "write",
     "Attach a NUMERIC, CATEGORICAL, or BOOLEAN evaluation score to a Langfuse trace or observation.",
     {
-      project: z.string().optional(),
-      traceId: z.string().min(1),
-      name: z.string().min(1),
-      value: z.union([z.number(), z.string()]),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      traceId: z.string().max(INPUT_LIMITS.id).min(1),
+      name: z.string().max(INPUT_LIMITS.name).min(1),
+      value: z.union([z.number().finite(), z.string().max(1024)]),
       dataType: z.enum(["NUMERIC", "CATEGORICAL", "BOOLEAN"]).optional(),
-      observationId: z.string().optional(),
-      configId: z.string().optional(),
-      comment: z.string().optional(),
-      id: z.string().optional(),
+      observationId: z.string().max(INPUT_LIMITS.id).optional(),
+      configId: z.string().max(INPUT_LIMITS.id).optional(),
+      comment: z.string().max(INPUT_LIMITS.comment).optional(),
+      id: z.string().max(INPUT_LIMITS.id).optional(),
     },
     async (args) => {
       try {
@@ -1062,6 +1237,12 @@ export function createLangfuseMcpServer(
       } catch (error) {
         return errorResult("Failed to create score", error);
       }
+    },
+    {
+      title: "Create score",
+      destructive: true,
+      approvalTarget: (a) => `${a.project ?? registry.defaultProjectName}:${a.traceId}:${a.name}`,
+      approvalTargetDoc: "'<project>:<traceId>:<scoreName>'",
     }
   );
 
@@ -1070,13 +1251,13 @@ export function createLangfuseMcpServer(
     "read",
     "List evaluation scores in Langfuse within a bounded time window (Scores API v3 on Langfuse v4, legacy fallback on v3).",
     {
-      project: z.string().optional(),
-      fromTimestamp: z.string().optional(),
-      toTimestamp: z.string().optional(),
-      name: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      fromTimestamp: timestamp().optional(),
+      toTimestamp: timestamp().optional(),
+      name: z.string().max(INPUT_LIMITS.name).optional(),
       source: z.enum(["API", "EVAL", "ANNOTATION"]).optional(),
       limit: z.coerce.number().int().min(1).max(100).default(25),
-      cursor: z.string().optional().describe("Langfuse v4 pagination cursor from a previous call."),
+      cursor: z.string().max(INPUT_LIMITS.cursor).optional().describe("Langfuse v4 pagination cursor from a previous call."),
       page: z.coerce.number().int().min(1).default(1).describe("Legacy (Langfuse v3) page number."),
     },
     async (args) => {
@@ -1091,7 +1272,7 @@ export function createLangfuseMcpServer(
             maxRows: args.limit,
             cursor: args.cursor,
             fallback: async () => {
-              const legacy = await ctx.client.api.scoreGet({
+              const legacy = await ctx.client.api.scoreV2Get({
                 fromTimestamp: range.fromTimestamp,
                 toTimestamp: range.toTimestamp,
                 name: args.name,
@@ -1124,7 +1305,7 @@ export function createLangfuseMcpServer(
     "read",
     "List defined ScoreConfig schemas in Langfuse so evaluators enforce consistent score names and bounds.",
     {
-      project: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
       limit: z.coerce.number().int().min(1).max(100).default(50),
       page: z.coerce.number().int().min(1).default(1),
     },
@@ -1153,7 +1334,7 @@ export function createLangfuseMcpServer(
     "read",
     "List evaluation datasets stored in Langfuse.",
     {
-      project: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
       limit: z.coerce.number().int().min(1).max(100).default(25),
       page: z.coerce.number().int().min(1).default(1),
     },
@@ -1178,14 +1359,13 @@ export function createLangfuseMcpServer(
     "read",
     "List experiment runs for a specific Langfuse dataset (Experiments API on Langfuse v4, legacy dataset-runs fallback on v3).",
     {
-      project: z.string().optional(),
-      datasetName: z.string().min(1),
-      fromStartTime: z
-        .string()
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      datasetName: z.string().max(INPUT_LIMITS.name).min(1),
+      fromStartTime: timestamp()
         .optional()
         .describe("Earliest experiment start to include (Langfuse v4 requires a bound; default 90 days)."),
       limit: z.coerce.number().int().min(1).max(100).default(20),
-      cursor: z.string().optional().describe("Langfuse v4 pagination cursor from a previous call."),
+      cursor: z.string().max(INPUT_LIMITS.cursor).optional().describe("Langfuse v4 pagination cursor from a previous call."),
       page: z.coerce.number().int().min(1).default(1).describe("Legacy (Langfuse v3) page number."),
     },
     async (args) => {
@@ -1223,16 +1403,15 @@ export function createLangfuseMcpServer(
     "write",
     "Automation: fetch a production trace by ID and save its input/output directly into a Langfuse dataset as a regression test item linked to sourceTraceId.",
     {
-      project: z.string().optional(),
-      traceId: z.string().min(1),
-      datasetName: z.string().min(1),
-      expectedOutput: z.unknown().optional(),
-      metadata: z.record(z.unknown()).optional(),
-      fromTimestamp: z
-        .string()
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      traceId: z.string().max(INPUT_LIMITS.id).min(1),
+      datasetName: z.string().max(INPUT_LIMITS.name).min(1),
+      expectedOutput: safeJson().optional(),
+      metadata: safeRecord().optional(),
+      fromTimestamp: timestamp()
         .optional()
         .describe("Trace lookup window start (Langfuse v4; default 30 days back)."),
-      toTimestamp: z.string().optional(),
+      toTimestamp: timestamp().optional(),
     },
     async (args) => {
       try {
@@ -1270,6 +1449,12 @@ export function createLangfuseMcpServer(
           error
         );
       }
+    },
+    {
+      title: "Promote trace to dataset",
+      destructive: false,
+      approvalTarget: (a) => `${a.project ?? registry.defaultProjectName}:${a.datasetName}:${a.traceId}`,
+      approvalTargetDoc: "'<project>:<datasetName>:<traceId>'",
     }
   );
 
@@ -1278,16 +1463,16 @@ export function createLangfuseMcpServer(
     "write",
     "Automation: run a Langfuse prompt version against items in a dataset via the Langfuse AI Gateway and record the results as a Langfuse experiment (OTel experiment spans on Langfuse v4, dataset-run-items on v3).",
     {
-      project: z.string().optional(),
-      datasetName: z.string().min(1).describe("Target Langfuse dataset name."),
-      promptName: z.string().min(1).describe("Langfuse prompt name to evaluate."),
-      promptLabel: z.string().optional().describe("Prompt label (e.g. 'staging' or 'production')."),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      datasetName: z.string().max(INPUT_LIMITS.name).min(1).describe("Target Langfuse dataset name."),
+      promptName: z.string().max(INPUT_LIMITS.name).min(1).describe("Langfuse prompt name to evaluate."),
+      promptLabel: z.string().max(INPUT_LIMITS.label).optional().describe("Prompt label (e.g. 'staging' or 'production')."),
       model: z
-        .string()
+        .string().max(INPUT_LIMITS.name)
         .min(1)
         .describe("AI Gateway model ID (e.g. 'openai:gpt-4o-mini' or 'route:default')."),
       runName: z
-        .string()
+        .string().max(INPUT_LIMITS.name)
         .min(1)
         .describe("Unique name for this experiment run (e.g. 'prompt-v4-eval-2026-12-10')."),
       maxItems: z.coerce.number()
@@ -1342,7 +1527,7 @@ export function createLangfuseMcpServer(
                 ? (prompt as ChatPromptClient).compile(vars)
                 : [{ role: "user", content: (prompt as TextPromptClient).compile(vars) }];
 
-            const gwRes = await fetch(
+            const gwRes = await boundedFetch(
               `${config.aiGatewayPublicUrl}/openai/v1/chat/completions`,
               {
                 method: "POST",
@@ -1363,7 +1548,7 @@ export function createLangfuseMcpServer(
                 datasetItemId: item.id,
                 status: "error",
                 latencyMs,
-                error: `HTTP ${gwRes.status}: ${await gwRes.text()}`,
+                error: `HTTP ${gwRes.status}: ${redactSecrets((await gwRes.text()).slice(0, 500))}`,
               };
             }
 
@@ -1479,6 +1664,13 @@ export function createLangfuseMcpServer(
       } catch (error) {
         return errorResult("Failed to run dataset experiment", error);
       }
+    },
+    {
+      title: "Run dataset experiment",
+      destructive: false,
+      timeoutMultiplier: 5,
+      approvalTarget: (a) => `${a.project ?? registry.defaultProjectName}:${a.datasetName}:${a.runName}`,
+      approvalTargetDoc: "'<project>:<datasetName>:<runName>'",
     }
   );
 
@@ -1531,7 +1723,7 @@ export function createLangfuseMcpServer(
       }
 
       try {
-        const res = await fetch(`${targetUrl}/openai/v1/models`, {
+        const res = await boundedFetch(`${targetUrl}/openai/v1/models`, {
           headers: {
             Authorization: `Bearer ${config.aiGatewayKey}`,
           },
@@ -1562,7 +1754,7 @@ export function createLangfuseMcpServer(
     "read",
     "Audit the deployed Langfuse instance against Langfuse manual best practices: checks API health, error observations, prompt label hygiene, AI Gateway readiness, and evaluation score coverage.",
     {
-      project: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
       lookbackHours: z.coerce.number().int().min(1).max(168).default(24),
     },
     async (args) => {
@@ -1785,8 +1977,8 @@ export function createLangfuseMcpServer(
     "read",
     "Inspect observations for a trace or time window to detect runaway tool-call loops, step-over-step context blowups, and high error ratios.",
     {
-      project: z.string().optional(),
-      traceId: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      traceId: z.string().max(INPUT_LIMITS.id).optional(),
       lookbackHours: z.coerce.number().int().min(1).max(168).default(24),
       limit: z.coerce.number().int().min(1).max(100).default(100),
     },
@@ -1830,8 +2022,8 @@ export function createLangfuseMcpServer(
     "read",
     "Forensics on reasoning/thinking tokens vs. final output tokens across GENERATION observations to optimize latency and cost.",
     {
-      project: z.string().optional(),
-      traceId: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      traceId: z.string().max(INPUT_LIMITS.id).optional(),
       lookbackHours: z.coerce.number().int().min(1).max(168).default(24),
     },
     async (args) => {
@@ -1875,8 +2067,8 @@ export function createLangfuseMcpServer(
     "read",
     "Issue a short-lived HMAC-SHA-512 HITL approval nonce for a high-risk write action (e.g. promoting a prompt to 'production').",
     {
-      action: z.string().min(1).describe("Action name, e.g. 'promote-prompt-label'."),
-      target: z.string().min(1).describe("Target identifier, e.g. 'soc-triage:v4->production'."),
+      action: z.string().max(256).min(1).describe("Action name, e.g. 'promote-prompt-label'."),
+      target: z.string().max(1024).min(1).describe("Target identifier, e.g. 'soc-triage:v4->production'."),
       ttlSeconds: z.coerce.number().int().min(30).max(900).default(300),
     },
     async (args) => {
@@ -1887,7 +2079,8 @@ export function createLangfuseMcpServer(
         algorithm: "HMAC-SHA-512 (CNSA 2.0 aligned)",
         ...issued,
       });
-    }
+    },
+    { title: "Request HITL write approval", openWorld: false }
   );
 
   registerTool(
@@ -1895,8 +2088,8 @@ export function createLangfuseMcpServer(
     "read",
     "Compare two numeric versions of a Langfuse prompt or skill side-by-side (added/removed lines and model config delta).",
     {
-      project: z.string().optional(),
-      name: z.string().min(1),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      name: z.string().max(INPUT_LIMITS.name).min(1),
       fromVersion: z.coerce.number().int().positive(),
       toVersion: z.coerce.number().int().positive(),
     },
@@ -1933,7 +2126,7 @@ export function createLangfuseMcpServer(
     "read",
     "Project 30-day LLM spend burn rate from recent daily metrics and flag anomalous daily cost spikes.",
     {
-      project: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
       lookbackDays: z.coerce.number().int().min(1).max(30).default(7),
       monthlyBudgetUsd: z.coerce.number().positive().optional(),
     },
@@ -1947,16 +2140,20 @@ export function createLangfuseMcpServer(
             buildDailyMetricsQuery({ range, byModel: false, rowLimit: 1000 })
           )}`,
           () =>
-            ctx.client.api.metricsDaily({
-              fromTimestamp: range.fromTimestamp,
-              toTimestamp: range.toTimestamp,
-              limit: args.lookbackDays,
-              page: 1,
-            })
+            registry.legacyGet<{ data?: Array<{ totalCost?: number }> }>(
+              ctx,
+              "/api/public/metrics/daily",
+              {
+                fromTimestamp: range.fromTimestamp,
+                toTimestamp: range.toTimestamp,
+                limit: args.lookbackDays,
+                page: 1,
+              }
+            )
         );
         const costs =
           daily.apiVersion === "v1-fallback"
-            ? (daily.data as { data: Array<{ totalCost?: number }> }).data.map((d) =>
+            ? ((daily.data as { data?: Array<{ totalCost?: number }> }).data ?? []).map((d) =>
                 Number(d.totalCost ?? 0)
               )
             : dailyCostsFromMetricsV2(
@@ -1992,7 +2189,7 @@ export function createLangfuseMcpServer(
     "read",
     "Scan recent traces for unredacted PII/secrets (SSN, credit card, private keys, API keys, emails) and report affected trace IDs.",
     {
-      project: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
       lookbackHours: z.coerce.number().int().min(1).max(168).default(24),
       limit: z.coerce.number().int().min(1).max(50).default(20),
     },
@@ -2075,10 +2272,10 @@ export function createLangfuseMcpServer(
     "read",
     "Correlate multi-agent traces across a shared sessionId into a chronological handoff timeline with per-step cost and latency.",
     {
-      project: z.string().optional(),
-      sessionId: z.string().min(1),
-      fromTimestamp: z.string().optional(),
-      toTimestamp: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      sessionId: z.string().max(INPUT_LIMITS.id).min(1),
+      fromTimestamp: timestamp().optional(),
+      toTimestamp: timestamp().optional(),
     },
     async (args) => {
       try {
@@ -2129,8 +2326,8 @@ export function createLangfuseMcpServer(
     "read",
     "Compare human ANNOTATION scores against automated EVAL (LLM-as-a-Judge) scores over a bounded window to detect judge drift or bias.",
     {
-      project: z.string().optional(),
-      scoreName: z.string().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional(),
+      scoreName: z.string().max(INPUT_LIMITS.name).optional(),
       lookbackDays: z.coerce.number().int().min(1).max(30).default(14),
     },
     async (args) => {
@@ -2145,7 +2342,7 @@ export function createLangfuseMcpServer(
             {
               maxRows: 1000,
               fallback: async () => {
-                const legacy = await ctx.client.api.scoreGet({
+                const legacy = await ctx.client.api.scoreV2Get({
                   fromTimestamp: range.fromTimestamp,
                   toTimestamp: range.toTimestamp,
                   name: args.scoreName,
@@ -2250,7 +2447,8 @@ export function createLangfuseMcpServer(
         edgeTlsNote:
           "Configure your reverse proxy (OpenSSL 3.5+ / Nginx / Caddy / Cloudflare Tunnel) for TLS 1.3 with TLS_AES_256_GCM_SHA384 and ML-KEM-1024 key exchange. See docs/CNSA-2.0-HARDENING.md.",
       });
-    }
+    },
+    { title: "Audit CNSA 2.0 posture", openWorld: false }
   );
 
   return server;

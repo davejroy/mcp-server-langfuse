@@ -5,6 +5,7 @@
 
 import { Langfuse } from "langfuse";
 import type { LangfuseProjectProfile, ServerConfig } from "./config.js";
+import { boundedFetch } from "./guardrails.js";
 import { CircuitBreaker } from "./resilience.js";
 
 /** Which read API generation served a response. */
@@ -65,6 +66,19 @@ export function isResponseLike(
   );
 }
 
+/**
+ * Routes the Langfuse SDK's public-API HTTP client through {@link boundedFetch}
+ * so every SDK call gets the upstream timeout, tool-call cancellation, and the
+ * response-size cap. The SDK keeps `customFetch` as an instance field.
+ */
+export function hardenSdkClient(client: Langfuse): void {
+  const api = client.api as unknown as { customFetch?: typeof fetch };
+  if (api && typeof api === "object") {
+    api.customFetch = ((input: string | URL | Request, init?: RequestInit) =>
+      boundedFetch(input, init)) as typeof fetch;
+  }
+}
+
 export interface ProjectContext {
   name: string;
   profile: LangfuseProjectProfile;
@@ -79,18 +93,28 @@ export interface ProjectContext {
 export class LangfuseProjectRegistry {
   private readonly projects = new Map<string, ProjectContext>();
   public readonly defaultProjectName: string;
+  /** Upper bound on pages followed by one cursor-paginated read. */
+  public readonly maxPages: number;
+  /** Upper bound on rows collected by one paginated read. */
+  public readonly maxRows: number;
 
   constructor(private readonly config: ServerConfig) {
     this.defaultProjectName = config.defaultProject;
+    this.maxPages = config.maxPages ?? 50;
+    this.maxRows = config.maxRows ?? 5000;
     for (const [name, profile] of Object.entries(config.projects)) {
+      const client = new Langfuse({
+        publicKey: profile.publicKey,
+        secretKey: profile.secretKey,
+        baseUrl: profile.baseUrl,
+        // Bounds prompt fetches made by the SDK core (getPrompt).
+        requestTimeout: config.upstreamTimeoutMs ?? 30_000,
+      });
+      hardenSdkClient(client);
       this.projects.set(name, {
         name,
         profile,
-        client: new Langfuse({
-          publicKey: profile.publicKey,
-          secretKey: profile.secretKey,
-          baseUrl: profile.baseUrl,
-        }),
+        client,
         breaker: new CircuitBreaker(
           config.circuitBreakerThreshold,
           config.circuitBreakerCooldownMs
@@ -114,6 +138,13 @@ export class LangfuseProjectRegistry {
       isDefault: ctx.name === this.defaultProjectName,
       circuitState: ctx.breaker.getState(),
     }));
+  }
+
+  /** True when at least one project circuit breaker is OPEN (readiness). */
+  anyCircuitOpen(): boolean {
+    return Array.from(this.projects.values()).some(
+      (ctx) => ctx.breaker.getState() === "OPEN"
+    );
   }
 
   /**
@@ -163,7 +194,7 @@ export class LangfuseProjectRegistry {
 
       let res: Response;
       try {
-        res = await fetch(
+        res = await boundedFetch(
           `${ctx.profile.baseUrl.replace(/\/+$/, "")}${pathWithQuery}`,
           {
             headers: {
@@ -192,6 +223,41 @@ export class LangfuseProjectRegistry {
       }
       return { apiVersion: primaryLabel, data: (await res.json()) as T };
     });
+  }
+
+  /**
+   * Plain authenticated GET against a legacy (Langfuse v3) public endpoint
+   * that the SDK no longer wraps (e.g. `/api/public/metrics/daily`). Used only
+   * inside fallbacks, which already run within the project circuit breaker.
+   */
+  async legacyGet<T>(
+    ctx: ProjectContext,
+    path: string,
+    query: Record<string, string | number | string[] | undefined>
+  ): Promise<T> {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(query)) {
+      if (v === undefined) continue;
+      if (Array.isArray(v)) v.forEach((item) => q.append(k, item));
+      else q.set(k, String(v));
+    }
+    const qs = q.toString();
+    const pathWithQuery = `${path}${qs ? `?${qs}` : ""}`;
+    const res = await boundedFetch(
+      `${ctx.profile.baseUrl.replace(/\/+$/, "")}${pathWithQuery}`,
+      {
+        headers: {
+          Authorization: `Basic ${Buffer.from(
+            `${ctx.profile.publicKey}:${ctx.profile.secretKey}`
+          ).toString("base64")}`,
+          Accept: "application/json",
+        },
+      }
+    );
+    if (!res.ok) {
+      throw new LangfuseHttpError(pathWithQuery, res.status, await safeText(res));
+    }
+    return (await res.json()) as T;
   }
 
   /**

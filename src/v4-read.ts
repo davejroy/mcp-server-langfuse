@@ -85,7 +85,27 @@ export interface PagedRows<T> {
   meta?: unknown;
 }
 
-type Registry = Pick<LangfuseProjectRegistry, "fetchWithFallback">;
+type Registry = Pick<LangfuseProjectRegistry, "fetchWithFallback"> &
+  Partial<Pick<LangfuseProjectRegistry, "maxPages" | "maxRows">>;
+
+/** Default pagination bounds when the registry does not carry config. */
+export const DEFAULT_MAX_PAGES = 50;
+export const DEFAULT_MAX_ROWS = 5000;
+
+/**
+ * Bounds a cursor-paginated read: caps total rows and pages, and stops on an
+ * empty page or a cursor that does not advance (defends against an upstream
+ * that keeps returning the same cursor, which would otherwise loop forever).
+ */
+export function paginationBounds(
+  registry: Registry,
+  requestedRows: number
+): { maxRows: number; maxPages: number } {
+  return {
+    maxRows: Math.max(1, Math.min(requestedRows, registry.maxRows ?? DEFAULT_MAX_ROWS)),
+    maxPages: Math.max(1, registry.maxPages ?? DEFAULT_MAX_PAGES),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Field groups
@@ -515,15 +535,18 @@ export async function fetchObservationRows(
     fallback: () => Promise<{ data: ObservationRow[]; meta?: unknown }>;
   }
 ): Promise<PagedRows<ObservationRow>> {
-  const pageSize = Math.min(opts.pageSize ?? 100, 1000, opts.maxRows);
+  const bounds = paginationBounds(registry, opts.maxRows);
+  const pageSize = Math.min(opts.pageSize ?? 100, 1000, bounds.maxRows);
   const rows: ObservationRow[] = [];
   let cursor = opts.cursor;
   let first = true;
+  let pages = 0;
 
-  while (rows.length < opts.maxRows) {
+  while (rows.length < bounds.maxRows && pages < bounds.maxPages) {
+    pages += 1;
     const path = buildObservationsQuery({
       ...query,
-      limit: Math.min(pageSize, opts.maxRows - rows.length),
+      limit: Math.min(pageSize, bounds.maxRows - rows.length),
       cursor,
     });
     const page = await registry.fetchWithFallback<V2Page<ObservationRow>>(
@@ -541,9 +564,12 @@ export async function fetchObservationRows(
       return { apiVersion: "v1-fallback", data: page.data.data ?? [], meta: page.data.meta };
     }
     first = false;
-    rows.push(...(page.data.data ?? []));
-    cursor = page.data.meta?.cursor ?? undefined;
-    if (!cursor) break;
+    const batch = page.data.data ?? [];
+    rows.push(...batch);
+    const next = page.data.meta?.cursor ?? undefined;
+    const stalled = next !== undefined && next === cursor;
+    cursor = next;
+    if (!cursor || batch.length === 0 || stalled) break;
   }
   return { apiVersion: "v2", data: rows, cursor };
 }
@@ -559,13 +585,16 @@ export async function fetchScores(
     fallback: () => Promise<{ data: Array<Record<string, unknown>>; meta?: unknown }>;
   }
 ): Promise<PagedRows<Record<string, unknown>>> {
+  const bounds = paginationBounds(registry, opts.maxRows);
   const rows: Array<Record<string, unknown>> = [];
   let cursor = opts.cursor;
   let first = true;
-  while (rows.length < opts.maxRows) {
+  let pages = 0;
+  while (rows.length < bounds.maxRows && pages < bounds.maxPages) {
+    pages += 1;
     const path = buildScoresV3Query({
       ...query,
-      limit: Math.min(100, opts.maxRows - rows.length),
+      limit: Math.min(100, bounds.maxRows - rows.length),
       cursor,
     });
     const page = await registry.fetchWithFallback<V2Page<Record<string, unknown>>>(
@@ -583,9 +612,12 @@ export async function fetchScores(
       return { apiVersion: "v1-fallback", data: page.data.data ?? [], meta: page.data.meta };
     }
     first = false;
-    rows.push(...(page.data.data ?? []));
-    cursor = page.data.meta?.cursor ?? undefined;
-    if (!cursor) break;
+    const batch = page.data.data ?? [];
+    rows.push(...batch);
+    const next = page.data.meta?.cursor ?? undefined;
+    const stalled = next !== undefined && next === cursor;
+    cursor = next;
+    if (!cursor || batch.length === 0 || stalled) break;
   }
   return { apiVersion: "v3", data: rows, cursor };
 }
