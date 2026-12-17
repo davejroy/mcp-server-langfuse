@@ -381,7 +381,11 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
       return;
     }
     if (origin) {
-      res.setHeader("Access-Control-Allow-Origin", origin);
+      // Safe: `origin` reaches this line only after isOriginAllowed() matched
+      // it against MCP_ALLOWED_ORIGINS (or loopback on a loopback bind); any
+      // other Origin was rejected with 403 above. Never "*", never reflected
+      // blindly, and credentials are not enabled.
+      res.setHeader("Access-Control-Allow-Origin", origin); // nosemgrep: javascript.express.security.cors-misconfiguration.cors-misconfiguration
       res.setHeader("Vary", "Origin");
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
       res.setHeader(
