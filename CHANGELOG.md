@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- `docs/COMPARISON.md`: factual side-by-side of Langfuse's built-in MCP server (`/api/public/mcp`, about 113 tools) and this server, with what each does that the other does not and how to run both in one client.
+- `docs/LANGFUSE-ADOPTION-GUIDE.md`: profile-based (solo, team, governed) "now / later / skip" checklist across eight Langfuse capability areas.
+- `docs/specs/adoption-advisor/`: SPEC and tickets for the read-only `audit-langfuse-adoption` tool, `langfuse-adoption-plan` prompt and `langfuse://adoption/guide` resource. Not implemented yet.
+- `GLOSSARY.md`: shared terms for docs, spec, code and tickets.
+- `SECURITY.md`: supported versions and private reporting.
+
+### Changed
+- README positions the project as an open-source complement to the built-in server rather than a fork tracking the archived upstream.
+- npm package renamed to the scoped `@davejroy/mcp-server-langfuse` (`publishConfig.access: public`); `files` now ships CHANGELOG, SECURITY and LICENSE. The MCP `serverInfo.name` stays `mcp-server-langfuse`.
+- CI test matrix adds Node 26 (LTS) alongside 22 and 24.
+- Test fixtures use neutral names.
+
 ## [2.3.0] - 2026-12-17
 
 ### BREAKING CHANGES

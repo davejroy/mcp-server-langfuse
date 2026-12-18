@@ -2,7 +2,17 @@
 
 An enhanced Model Context Protocol (MCP) server for **self-hosted and Cloud Langfuse** deployments. It extends the original prompt-only MCP server with full prompt lifecycle automation, bounded trace/observation observability, daily cost/usage analytics, evaluation scoring, trace-to-dataset regression pipelines, self-hosted AI Gateway diagnostics, and dual **`stdio` + Streamable HTTP** transports for **Claude Desktop, Claude Code, OpenAI Codex, and ChatGPT**.
 
-> **Note on Langfuse's built-in MCP server:** Newer Langfuse deployments also include a built-in MCP endpoint at `<LANGFUSE_BASEURL>/api/public/mcp`. This custom server remains ideal when you want local `stdio` access, self-hosted Docker/VPS Streamable HTTP hosting with custom Bearer auth, AI Gateway diagnostics (`check-ai-gateway`), or opinionated automations like `promote-trace-to-dataset` and `audit-langfuse-health`.
+## Open-source complement to Langfuse's built-in MCP server
+
+Langfuse ships its own MCP server inside every deployment at `<LANGFUSE_BASEURL>/api/public/mcp` (about 113 tools, HTTP only, authenticated with a Langfuse secret key). This project does not replace it and does not track the archived upstream `langfuse/mcp-server-langfuse`. It adds what the built-in server leaves out:
+
+- **Transports and hosting:** local `stdio` for Claude Desktop, Claude Code and Codex, and a self-hosted Streamable HTTP gateway that keeps the Langfuse key server-side behind your own Bearer token or OAuth 2.1.
+- **Operator safety rails:** read-only mode, tool allow-lists, protected labels, production-write guard, human approval tokens for writes, and a SHA-512 hash-chained audit log with signed webhooks.
+- **Analysis over traces and spend:** agent loop and cost anomalies, reasoning-token efficiency, burn-rate forecasts, PII and secret scans, multi-agent handoff timelines, judge-vs-human drift, prompt version diffs.
+- **Self-hosted operations:** Langfuse health audit and AI Gateway diagnostics.
+- **Guided adoption (in design):** the Langfuse Adoption Advisor tells a team which Langfuse capabilities to turn on now, later, or skip, with evidence from the project. Read the human version today: [`docs/LANGFUSE-ADOPTION-GUIDE.md`](docs/LANGFUSE-ADOPTION-GUIDE.md).
+
+Full side-by-side, including what the built-in server does that this one does not: [`docs/COMPARISON.md`](docs/COMPARISON.md). Terms: [`GLOSSARY.md`](GLOSSARY.md). Run both servers in one client; the built-in one is the hands, this one is the guard rails, the analyst and the guide.
 
 ## 60-Second Guided Setup (Docker — Recommended)
 
@@ -136,6 +146,15 @@ ChatGPT web requires an HTTPS Streamable HTTP endpoint. Deploy the included `Doc
 - Set `LANGFUSE_BASEURL` to your self-hosted Langfuse origin (e.g., `https://langfuse.yourdomain.com`).
 - Set `LANGFUSE_AI_GATEWAY_PUBLIC_URL` to your public HTTPS AI Gateway origin (not the Docker Compose default `http://localhost:3031`) and optionally `LANGFUSE_GATEWAY_KEY` so `check-ai-gateway` can verify `/openai/v1/models`.
 - Keep `LANGFUSE_CACHE_TTL_SECONDS=60` and `LANGFUSE_MAX_CONCURRENCY=5` to protect self-hosted CPU/RAM from prompt-list bursts.
+
+## Documentation
+
+- [`docs/COMPARISON.md`](docs/COMPARISON.md): built-in Langfuse MCP server vs this server, and how to run both.
+- [`docs/LANGFUSE-ADOPTION-GUIDE.md`](docs/LANGFUSE-ADOPTION-GUIDE.md): what to turn on in Langfuse, what to skip, by profile.
+- [`docs/specs/adoption-advisor/SPEC.md`](docs/specs/adoption-advisor/SPEC.md): design of the `audit-langfuse-adoption` tool (not built yet).
+- [`docs/SECURITY-GUARDRAILS.md`](docs/SECURITY-GUARDRAILS.md): every limit, guard and env var.
+- [`docs/CNSA-2.0-HARDENING.md`](docs/CNSA-2.0-HARDENING.md): crypto posture.
+- [`GLOSSARY.md`](GLOSSARY.md), [`CHANGELOG.md`](CHANGELOG.md), [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Contributing
 
