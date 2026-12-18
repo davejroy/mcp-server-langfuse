@@ -1873,7 +1873,7 @@ export function createLangfuseMcpServer(
   registerTool(
     "request-write-approval",
     "read",
-    "Issue a short-lived HMAC-SHA-384 HITL approval nonce for a high-risk write action (e.g. promoting a prompt to 'production').",
+    "Issue a short-lived HMAC-SHA-512 HITL approval nonce for a high-risk write action (e.g. promoting a prompt to 'production').",
     {
       action: z.string().min(1).describe("Action name, e.g. 'promote-prompt-label'."),
       target: z.string().min(1).describe("Target identifier, e.g. 'soc-triage:v4->production'."),
@@ -1884,7 +1884,7 @@ export function createLangfuseMcpServer(
       return okResult({
         action: args.action,
         target: args.target,
-        algorithm: "HMAC-SHA-384 (CNSA 2.0 aligned)",
+        algorithm: "HMAC-SHA-512 (CNSA 2.0 aligned)",
         ...issued,
       });
     }
@@ -2198,14 +2198,14 @@ export function createLangfuseMcpServer(
   registerTool(
     "audit-cnsa2-posture",
     "read",
-    "Evaluate this MCP server deployment against NSA CNSA 2.0 readiness (256-bit token entropy, HTTPS/TLS transport, SHA-384 audit chain, JWKS verification).",
+    "Evaluate this MCP server deployment against NSA CNSA 2.0 readiness (256-bit token entropy, HTTPS/TLS transport, SHA-512 audit chain, JWKS verification).",
     {},
     async () => {
       const checks: Array<{ control: string; status: "PASS" | "WARN"; detail: string }> = [
         {
-          control: "Audit Chain & HITL Hashing (SHA-384 / FIPS 180-4)",
+          control: "Audit Chain & HITL Hashing (SHA-512 / FIPS 180-4)",
           status: "PASS",
-          detail: `Active SHA-384 hash chain (tip: ${auditLogger.getLastHash().slice(0, 16)}...) and HMAC-SHA-384 HITL nonces.`,
+          detail: `Active SHA-512 hash chain (tip: ${auditLogger.getLastHash().slice(0, 16)}...) and HMAC-SHA-512 HITL nonces.`,
         },
         {
           control: "Langfuse Upstream TLS",
@@ -2240,7 +2240,7 @@ export function createLangfuseMcpServer(
           detail:
             config.auditLogPath || config.auditWebhookUrl
               ? "Audit log sink configured."
-              : "Set MCP_AUDIT_LOG_PATH or MCP_AUDIT_WEBHOOK_URL to stream SHA-384 chained logs to your SIEM.",
+              : "Set MCP_AUDIT_LOG_PATH or MCP_AUDIT_WEBHOOK_URL to stream SHA-512 chained logs to your SIEM.",
         },
       ];
 

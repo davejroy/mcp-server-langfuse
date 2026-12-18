@@ -60,11 +60,11 @@ export interface ServerConfig {
   oauthJwksUri?: string;
   /** Optional OAuth 2.1 expected audience. */
   oauthAudience?: string;
-  /** Optional JSONL file path for SHA-384 hash-chained governance audit logs. */
+  /** Optional JSONL file path for SHA-512 hash-chained governance audit logs (legacy SHA-384 chains are resumed via an alg-transition entry). */
   auditLogPath?: string;
   /** Optional webhook URL (e.g. SIEM/Wazuh) for streaming governance audit entries. */
   auditWebhookUrl?: string;
-  /** Optional seed for HMAC-SHA-384 HITL approval tokens. */
+  /** Optional seed for HMAC-SHA-512 HITL approval tokens. */
   hitlSecret?: string;
   /** Optional public HTTPS origin for RFC 9728 protected resource metadata. */
   publicUrl?: string;

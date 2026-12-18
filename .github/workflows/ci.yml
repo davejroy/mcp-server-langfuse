@@ -12,6 +12,17 @@ permissions:
   contents: read
 
 jobs:
+  crypto-baseline:
+    name: Crypto baseline (OpenSSL >= 3.5 base images, SHA-512 preference)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check base images and hash defaults
+        run: bash scripts/check-crypto-baseline.sh .
+
   build-and-test:
     runs-on: ubuntu-latest
     strategy:

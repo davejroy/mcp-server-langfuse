@@ -1,4 +1,4 @@
-FROM node:26-alpine AS builder
+FROM node:26.15.1-alpine AS builder
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json ./
 RUN npm ci
@@ -6,7 +6,7 @@ COPY src ./src
 COPY test ./test
 RUN npm run build
 
-FROM node:26-alpine
+FROM node:26.15.1-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 ENV MCP_TRANSPORT=http

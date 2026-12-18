@@ -4,6 +4,18 @@ All notable changes, improvements, and fixes to `mcp-server-langfuse` are docume
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [Unreleased]
+
+### Changed
+- **Audit hash chain now uses SHA-512 (`src/governance.ts`):** New `GovernanceAuditLogger` entries are hashed with SHA-512 and record `"alg": "sha512"`. The argument digest field is renamed from `argsHashSha384` to `argsHash`. The house standard is SHA-512 wherever possible.
+- **HITL approval tokens now use HMAC-SHA-512** with a 512-bit derived key. Tokens are in-memory and single-use, so no migration is needed.
+
+### Added
+- **`verifyAuditChain` / `verifyAuditLogFile`:** These verify mixed legacy SHA-384 and SHA-512 chains, and reject a SHA-512 to SHA-384 downgrade.
+
+### Migration
+- Existing SHA-384 audit logs keep verifying. On start-up the logger resumes from the log tail. If the tail is a legacy entry, it writes one `alg-transition` entry linked to the legacy SHA-384 tip, then continues in SHA-512. Entries with no `alg` field are treated as legacy SHA-384. Webhook/SIEM parsers should read `alg` and `argsHash`. See `docs/CNSA-2.0-HARDENING.md`.
+
 ## [2.2.0] - 2026-12-10
 
 ### Added

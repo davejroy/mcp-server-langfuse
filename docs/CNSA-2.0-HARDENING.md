@@ -9,14 +9,27 @@ This guide maps the NSA **Commercial National Security Algorithm Suite 2.0 (CNSA
 | **Key Establishment** | `ML-KEM-1024` | NIST FIPS 203 | TLS 1.3 edge reverse proxy (Caddy/Nginx/Envoy/OpenSSL 3.5+ or Cloudflare Tunnel) |
 | **Digital Signatures** | `ML-DSA-87` | NIST FIPS 204 | TLS server certificates & OAuth 2.1 IdP signing keys (as ecosystem PKI adopts FIPS 204) |
 | **Symmetric Encryption** | `AES-256-GCM` | NIST FIPS 197 | TLS 1.3 cipher suite (`TLS_AES_256_GCM_SHA384`), Langfuse `ENCRYPTION_KEY`, disk/DB encryption |
-| **Hashing / MAC** | `SHA-384` or `SHA-512` | NIST FIPS 180-4 | **Implemented in code:** `GovernanceAuditLogger` SHA-384 hash chain & `HitlApprovalManager` HMAC-SHA-384 |
+| **Hashing / MAC** | `SHA-384` or `SHA-512` (house standard: `SHA-512`) | NIST FIPS 180-4 | **Implemented in code:** `GovernanceAuditLogger` SHA-512 hash chain & `HitlApprovalManager` HMAC-SHA-512 |
 | **Software / Container Signing** | `LMS` / `XMSS` (or `ML-DSA-87`) | NIST SP 800-208 | Signing release artifacts and GHCR container images in CI |
 
 ## What Is Implemented Directly in `mcp-server-langfuse`
 
-1. **SHA-384 Hash-Chained Audit Trail (`src/governance.ts`):** Every MCP tool call logged to `MCP_AUDIT_LOG_PATH` hashes arguments and chains `prevHash -> entryHash` using **SHA-384** (CNSA 2.0 compliant).
-2. **HMAC-SHA-384 HITL Approval Nonces (`src/governance.ts`):** High-risk write approval tokens use a 384-bit key and **HMAC-SHA-384**.
+1. **SHA-512 Hash-Chained Audit Trail (`src/governance.ts`):** Every MCP tool call logged to `MCP_AUDIT_LOG_PATH` hashes arguments and chains `prevHash -> entryHash` using **SHA-512** (CNSA 2.0 compliant). Each entry records `"alg": "sha512"`, and the algorithm is bound into the hashed data. See [Audit chain migration](#audit-chain-migration-sha-384---sha-512).
+2. **HMAC-SHA-512 HITL Approval Nonces (`src/governance.ts`):** High-risk write approval tokens use a 512-bit key and **HMAC-SHA-512**.
 3. **256-bit+ Token & TLS Posture Audit (`audit-cnsa2-posture` tool):** Verifies `MCP_AUTH_TOKEN` entropy (>= 256 bits), HTTPS enforcement on `LANGFUSE_BASEURL` and `LANGFUSE_AI_GATEWAY_PUBLIC_URL`, audit chain activation, and JWKS cryptographic verification.
+
+## Audit Chain Migration (SHA-384 -> SHA-512)
+
+Audit logs written by versions up to 2.2.0 use SHA-384. Those entries have no `alg` field and store `argsHashSha384`. New entries use SHA-512, carry `"alg": "sha512"` and store `argsHash`.
+
+- **No action needed for existing logs.** On start-up the logger reads the last line of `MCP_AUDIT_LOG_PATH`. If that line is a legacy SHA-384 entry, the next write is an `{"type": "alg-transition", "fromAlg": "sha384", "alg": "sha512", ...}` entry. Its `prevHash` is the legacy SHA-384 tip, so the old and new segments stay linked. All later entries are SHA-512.
+- **Verification** (`verifyAuditChain` / `verifyAuditLogFile` in `src/governance.ts`) accepts a legacy SHA-384 segment, then one transition entry, then SHA-512 entries. It rejects:
+  - a SHA-384 entry after any SHA-512 entry (downgrade),
+  - a SHA-512 entry directly after a SHA-384 entry with no transition entry,
+  - any hash or link mismatch, in either segment.
+- Legacy loggers did not resume from the log tail, so a legacy segment may restart at the all-zero SHA-384 genesis after each process restart. Verification accepts this for legacy entries only and reports the count as `legacyGenesisRestarts`. SHA-512 segments must be one unbroken chain.
+- SIEM consumers of `MCP_AUDIT_WEBHOOK_URL` should read the `alg` field (missing = `sha384`) and expect the `argsHash` field in place of `argsHashSha384`.
+- **Remaining SHA-384 uses (intentional):** verifying legacy entries, JWT `RS384`/`ES384` signature checks (the digest is fixed by RFC 7518 and the token issuer), and the TLS 1.3 `TLS_AES_256_GCM_SHA384` cipher suite.
 
 ## Where Real Post-Quantum Hardening Lives (Infrastructure Layer)
 

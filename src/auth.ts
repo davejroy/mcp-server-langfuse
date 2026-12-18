@@ -37,6 +37,9 @@ interface JwkEntry {
 const jwksCache = new Map<string, { keys: JwkEntry[]; fetchedAtMs: number }>();
 const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
 
+// SHA-384 exception to the SHA-512 house standard: RS384/ES384 are fixed by
+// RFC 7518 (JWA) and chosen by the token issuer, so the digest must match the
+// JWT "alg" header. SHA-512 variants (RS512/ES512) are accepted too.
 const JWT_ALG_TO_DIGEST: Record<string, string> = {
   RS256: "SHA256",
   RS384: "SHA384",
