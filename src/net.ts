@@ -123,7 +123,7 @@ export async function safeFetch(
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
   try {
-    return await fetch(url, { redirect: "manual", ...rest, signal });
+    return await fetch(url, { ...rest, redirect: "manual", signal });
   } catch (err) {
     if (timeoutSignal.aborted) throw new OutboundTimeoutError(url.host, timeoutMs);
     throw err;
