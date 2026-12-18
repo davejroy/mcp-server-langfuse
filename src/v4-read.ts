@@ -611,7 +611,7 @@ export async function fetchTrace(
       maxRows: maxObservations,
       pageSize: 500,
       fallback: async () => {
-        legacyTrace = (await ctx.client.api.traceGet(traceId)) as unknown as Record<string, unknown>;
+        legacyTrace = (await ctx.legacy.traceGet(traceId)) as unknown as Record<string, unknown>;
         return { data: [] };
       },
     }
@@ -653,7 +653,7 @@ export async function fetchSession(
       maxRows: maxObservations,
       pageSize: 1000,
       fallback: async () => {
-        legacy = (await ctx.client.api.sessionsGet(sessionId)) as unknown as Record<string, unknown>;
+        legacy = (await ctx.legacy.sessionsGet(sessionId)) as unknown as Record<string, unknown>;
         return { data: [] };
       },
     }

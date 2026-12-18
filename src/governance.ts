@@ -1,5 +1,5 @@
 /**
- * Agentic governance, anomaly detection, reasoning forensics, HITL approvals,
+ * Agentic governance, anomaly detection, reasoning forensics,
  * and SHA-512 tamper-evident audit logging (CNSA 2.0 aligned hashing).
  *
  * House standard: SHA-512 wherever possible. SHA-384 is retained ONLY to
@@ -9,6 +9,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { safeFetch } from "./net.js";
 import { isBlockedMetadataHost, redactSecrets } from "./security.js";
 
 /**
@@ -25,61 +26,6 @@ export function sha512Hex(input: string): string {
  */
 export function sha384Hex(input: string): string {
   return crypto.createHash("sha384").update(input, "utf8").digest("hex");
-}
-
-// ---------------------------------------------------------------------------
-// 1. Human-in-the-Loop (HITL) Approval Nonces (HMAC-SHA-512)
-// ---------------------------------------------------------------------------
-
-export interface ApprovalRecord {
-  action: string;
-  target: string;
-  expiresAtMs: number;
-}
-
-/**
- * Issues and verifies short-lived HMAC-SHA-512 approval tokens for high-risk
- * MCP write operations (e.g., promoting prompts to 'production').
- *
- * Tokens are in-memory, single-use and short-lived, so moving from
- * HMAC-SHA-384 to HMAC-SHA-512 needs no migration path.
- */
-export class HitlApprovalManager {
-  private readonly signingKey: Buffer;
-  private readonly pending = new Map<string, ApprovalRecord>();
-
-  constructor(secretSeed?: string) {
-    // Derive a 512-bit signing key using SHA-512 (house standard)
-    const raw = secretSeed ?? crypto.randomBytes(64).toString("hex");
-    this.signingKey = crypto.createHash("sha512").update(raw, "utf8").digest();
-  }
-
-  issue(action: string, target: string, ttlSeconds = 300): {
-    approvalToken: string;
-    expiresAt: string;
-  } {
-    const expiresAtMs = Date.now() + ttlSeconds * 1000;
-    const nonce = crypto.randomBytes(32).toString("hex");
-    const payload = `${action}|${target}|${expiresAtMs}|${nonce}`;
-    const mac = crypto
-      .createHmac("sha512", this.signingKey)
-      .update(payload, "utf8")
-      .digest("base64url");
-    const token = `${nonce}.${mac}`;
-    this.pending.set(token, { action, target, expiresAtMs });
-    return {
-      approvalToken: token,
-      expiresAt: new Date(expiresAtMs).toISOString(),
-    };
-  }
-
-  consume(token: string, expectedAction: string, expectedTarget: string): boolean {
-    const rec = this.pending.get(token);
-    if (!rec) return false;
-    this.pending.delete(token); // Single-use nonce
-    if (Date.now() > rec.expiresAtMs) return false;
-    return rec.action === expectedAction && rec.target === expectedTarget;
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -317,6 +263,8 @@ function readLastLine(filePath: string): string | null {
 
 export class GovernanceAuditLogger {
   private lastHash = GENESIS.sha512; // 512-bit genesis hash
+  private writeFailures = 0;
+  private webhookFailures = 0
   /** Set when resuming a legacy SHA-384 log: a transition entry is due. */
   private pendingTransitionFrom: string | null = null;
 
@@ -355,17 +303,31 @@ export class GovernanceAuditLogger {
       try {
         fs.mkdirSync(path.dirname(this.logPath), { recursive: true });
         fs.appendFileSync(this.logPath, `${JSON.stringify(entry)}\n`, "utf8");
-      } catch {
-        // Do not break MCP tool execution on audit disk write failure
+      } catch (err) {
+        // Never break tool execution on an audit write failure, but never hide it:
+        // count it, surface it in verify-audit-chain / audit-cnsa2-posture, and log it.
+        this.writeFailures += 1;
+        console.error(
+          `[audit] failed to append to ${this.logPath} (${this.writeFailures} failure(s) so far): ${err instanceof Error ? err.message : String(err)}`
+        );
       }
     }
 
     if (this.webhookUrl) {
-      void fetch(this.webhookUrl, {
+      void safeFetch(this.webhookUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(entry),
-      }).catch(() => {});
+      })
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        })
+        .catch((err: unknown) => {
+          this.webhookFailures += 1;
+          console.error(
+            `[audit] webhook delivery failed (${this.webhookFailures} failure(s) so far): ${err instanceof Error ? err.message : String(err)}`
+          );
+        });
     }
   }
 
@@ -418,6 +380,23 @@ export class GovernanceAuditLogger {
 
   getLastHash(): string {
     return this.lastHash;
+  }
+
+  /** Sink health for posture reporting. */
+  status(): {
+    logPath: string | null;
+    webhookConfigured: boolean;
+    writeFailures: number;
+    webhookFailures: number;
+    chainTip: string;
+  } {
+    return {
+      logPath: this.logPath ?? null,
+      webhookConfigured: !!this.webhookUrl,
+      writeFailures: this.writeFailures,
+      webhookFailures: this.webhookFailures,
+      chainTip: this.lastHash,
+    };
   }
 }
 

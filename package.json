@@ -27,8 +27,9 @@
     "LICENSE"
   ],
   "dependencies": {
+    "@langfuse/client": "6.2.0",
+    "@langfuse/core": "6.2.0",
     "@modelcontextprotocol/sdk": "1.32.2",
-    "langfuse": "3.35.2",
     "zod": "4.6.7"
   },
   "devDependencies": {

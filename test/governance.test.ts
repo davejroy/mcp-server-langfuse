@@ -10,7 +10,6 @@ import {
   analyzeReasoningEfficiency,
   diffPromptVersions,
   GovernanceAuditLogger,
-  HitlApprovalManager,
   scanTextForPolicyViolations,
   sha384Hex,
   verifyAuditChain,
@@ -189,18 +188,6 @@ describe("v2.2 Agentic Governance & CNSA 2.0 Crypto Controls", () => {
     // Deleting an entry in either segment breaks the link
     assert.equal(verifyAuditChain([...base.slice(0, 1), ...base.slice(2)]).valid, false);
     assert.equal(verifyAuditChain([...base.slice(0, 4), ...base.slice(5)]).valid, false);
-  });
-
-  it("issues and enforces single-use HMAC-SHA-512 HITL approval tokens", () => {
-    const mgr = new HitlApprovalManager("test-seed");
-    const { approvalToken } = mgr.issue("promote-prompt-label", "triage:v2->production", 60);
-    // HMAC-SHA-512 = 64-byte MAC = 86 base64url chars
-    assert.equal(approvalToken.split(".")[1].length, 86);
-    assert.equal(mgr.consume(approvalToken, "promote-prompt-label", "wrong-target"), false);
-    const second = mgr.issue("promote-prompt-label", "triage:v2->production", 60);
-    assert.equal(mgr.consume(second.approvalToken, "promote-prompt-label", "triage:v2->production"), true);
-    // Replay must fail
-    assert.equal(mgr.consume(second.approvalToken, "promote-prompt-label", "triage:v2->production"), false);
   });
 
   it("detects runaway tool-call loops and context blowup", () => {

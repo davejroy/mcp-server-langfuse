@@ -24,17 +24,45 @@ export class TokenBucketRateLimiter {
   private readonly capacity: number;
   private readonly refillPerMs: number;
 
-  constructor(requestsPerMinute: number) {
+  private lastSweepMs = 0;
+  /** Hard cap on tracked clients; the oldest bucket is dropped beyond it. */
+  private readonly maxBuckets: number;
+
+  constructor(requestsPerMinute: number, maxBuckets = 10_000) {
     this.capacity = Math.max(1, requestsPerMinute);
     this.refillPerMs = this.capacity / 60_000;
+    this.maxBuckets = Math.max(1, maxBuckets);
+  }
+
+  /** Number of client buckets currently tracked (for tests and metrics). */
+  size(): number {
+    return this.buckets.size;
+  }
+
+  /**
+   * Drops buckets that have refilled completely. A full bucket behaves exactly
+   * like a new one, so eviction never changes a rate-limit decision; it only
+   * stops memory from growing with every distinct client key.
+   */
+  sweep(nowMs = Date.now()): void {
+    const fullAfterMs = this.capacity / this.refillPerMs;
+    for (const [key, bucket] of this.buckets) {
+      if (nowMs - bucket.lastRefillMs >= fullAfterMs) this.buckets.delete(key);
+    }
+    this.lastSweepMs = nowMs;
   }
 
   /**
    * Consumes one token for `key` if available, returning retry metadata if denied.
    */
   consume(key: string, nowMs = Date.now()): RateLimitDecision {
+    if (nowMs - this.lastSweepMs >= 60_000) this.sweep(nowMs);
     let bucket = this.buckets.get(key);
     if (!bucket) {
+      if (this.buckets.size >= this.maxBuckets) {
+        const oldest = this.buckets.keys().next().value;
+        if (oldest !== undefined) this.buckets.delete(oldest);
+      }
       bucket = { tokens: this.capacity, lastRefillMs: nowMs };
       this.buckets.set(key, bucket);
     } else {

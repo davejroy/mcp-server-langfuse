@@ -8,6 +8,7 @@
  */
 
 import crypto from "node:crypto";
+import { safeFetch } from "./net.js";
 
 export interface SelfTracerOptions {
   enabled: boolean;
@@ -129,7 +130,7 @@ export class SelfTracer {
     };
 
     try {
-      await fetch(this.otlpEndpoint, {
+      await safeFetch(this.otlpEndpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

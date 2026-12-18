@@ -92,25 +92,50 @@ export function resolveTimeRange(
   return { fromTimestamp: from, toTimestamp: to };
 }
 
+/** Process-wide result defaults, set once from config at startup. */
+const resultDefaults = { redact: true, maxChars: 64_000, structured: true };
+
+export function configureResults(opts: {
+  redact?: boolean;
+  maxChars?: number;
+  structured?: boolean;
+}): void {
+  if (opts.redact !== undefined) resultDefaults.redact = opts.redact;
+  if (opts.maxChars !== undefined) resultDefaults.maxChars = opts.maxChars;
+  if (opts.structured !== undefined) resultDefaults.structured = opts.structured;
+}
+
 /**
  * Formats a successful MCP tool result with secret redaction and response size
- * bounding to mitigate OWASP LLM02 (Sensitive Info Disclosure) and LLM10 (DoS).
+ * bounding (OWASP LLM02 / LLM10). When the payload is a JSON object that fits
+ * the size bound, it is also returned as `structuredContent` (redacted the
+ * same way) so clients can read fields without parsing text.
  */
 export function okResult(
   payload: unknown,
   options: { redact?: boolean; maxChars?: number } = {}
 ): CallToolResult {
-  return {
-    content: [
-      {
-        type: "text",
-        text: serializeSafePayload(payload, {
-          redact: options.redact ?? true,
-          maxChars: options.maxChars ?? 64_000,
-        }),
-      },
-    ],
-  };
+  const redact = options.redact ?? resultDefaults.redact;
+  const maxChars = options.maxChars ?? resultDefaults.maxChars;
+  const text = serializeSafePayload(payload, { redact, maxChars });
+  const result: CallToolResult = { content: [{ type: "text", text }] };
+  const truncated = text.length > maxChars;
+  if (
+    resultDefaults.structured &&
+    !truncated &&
+    payload !== null &&
+    typeof payload === "object" &&
+    !Array.isArray(payload)
+  ) {
+    try {
+      result.structuredContent = JSON.parse(
+        redact ? redactSecrets(JSON.stringify(payload)) : JSON.stringify(payload)
+      ) as Record<string, unknown>;
+    } catch {
+      // Text block alone is still a complete answer.
+    }
+  }
+  return result;
 }
 
 /**

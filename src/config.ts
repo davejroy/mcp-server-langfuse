@@ -64,8 +64,6 @@ export interface ServerConfig {
   auditLogPath?: string;
   /** Optional webhook URL (e.g. SIEM/Wazuh) for streaming governance audit entries. */
   auditWebhookUrl?: string;
-  /** Optional seed for HMAC-SHA-512 HITL approval tokens. */
-  hitlSecret?: string;
   /** Optional public HTTPS origin for RFC 9728 protected resource metadata. */
   publicUrl?: string;
   /** Must be true ONLY when an upstream reverse proxy verifies JWT signatures. */
@@ -90,7 +88,40 @@ export interface ServerConfig {
   circuitBreakerThreshold: number;
   /** Cooldown window in milliseconds before half-opening the circuit breaker. */
   circuitBreakerCooldownMs: number;
+  /** Toolsets to expose (MCP_TOOLSETS, default all). */
+  toolsets: Set<Toolset>;
+  /** Timeout for every outbound HTTP request in milliseconds. */
+  httpTimeoutMs: number;
+  /** Hosts this server may call: derived from its own config plus MCP_OUTBOUND_ALLOWED_HOSTS. */
+  outboundAllowedHosts: string[];
+  /** Reverse-proxy addresses whose X-Forwarded-For header is trusted (exact IPs). */
+  trustedProxies: string[];
+  /** JWT algorithms accepted from the OAuth issuer's JWKS. */
+  oauthAllowedAlgs: string[];
+  /** When true (default), OAuth tokens must carry mcp:read or mcp:write scope. */
+  oauthRequireScopes: boolean;
+  /** Idle timeout for Streamable HTTP sessions in milliseconds. */
+  httpSessionIdleMs: number;
+  /** Maximum concurrent Streamable HTTP sessions. */
+  httpMaxSessions: number;
+  /** Include structuredContent alongside the text block in tool results. */
+  structuredOutput: boolean;
 }
+
+/** Tool groups that can be switched on with MCP_TOOLSETS. */
+export const TOOLSETS = [
+  "platform",
+  "prompts",
+  "skills",
+  "observability",
+  "evaluation",
+  "datasets",
+  "governance",
+] as const;
+export type Toolset = (typeof TOOLSETS)[number];
+
+/** JWT algorithms supported by the native JWKS verifier. */
+export const SUPPORTED_JWT_ALGS = ["RS256", "RS384", "RS512", "ES256", "ES384", "ES512"] as const;
 
 function parsePositiveInt(
   raw: string | undefined,
@@ -120,6 +151,30 @@ function parseCsvList(raw: string | undefined): string[] {
     .split(",")
     .map((v) => v.trim())
     .filter(Boolean);
+}
+
+function parseToolsets(raw: string | undefined): Set<Toolset> {
+  const list = parseCsvList(raw).map((t) => t.toLowerCase());
+  if (list.length === 0 || list.includes("all")) return new Set(TOOLSETS);
+  const unknown = list.filter((t) => !(TOOLSETS as readonly string[]).includes(t));
+  if (unknown.length > 0) {
+    throw new Error(
+      `Invalid MCP_TOOLSETS entr${unknown.length > 1 ? "ies" : "y"} ${unknown.join(", ")}: expected any of ${TOOLSETS.join(", ")} or "all".`
+    );
+  }
+  return new Set(list as Toolset[]);
+}
+
+function parseAllowedAlgs(raw: string | undefined): string[] {
+  const list = parseCsvList(raw).map((a) => a.toUpperCase());
+  if (list.length === 0) return [...SUPPORTED_JWT_ALGS];
+  const unknown = list.filter((a) => !(SUPPORTED_JWT_ALGS as readonly string[]).includes(a));
+  if (unknown.length > 0) {
+    throw new Error(
+      `Invalid MCP_OAUTH_ALLOWED_ALGS: ${unknown.join(", ")} not supported (use ${SUPPORTED_JWT_ALGS.join(", ")}).`
+    );
+  }
+  return list;
 }
 
 /** True for 127.0.0.0/8, ::1, and "localhost" bind addresses. */
@@ -302,7 +357,6 @@ export function loadConfig(
     auditWebhookUrl: env.MCP_AUDIT_WEBHOOK_URL?.trim()
       ? validateUrl(env.MCP_AUDIT_WEBHOOK_URL, "MCP_AUDIT_WEBHOOK_URL")
       : undefined,
-    hitlSecret: env.MCP_HITL_SECRET?.trim() || undefined,
     publicUrl,
     trustProxyJwt: parseBoolean(env.MCP_TRUST_PROXY_JWT, false),
     corsOrigin,
@@ -335,7 +389,51 @@ export function loadConfig(
         "MCP_CIRCUIT_BREAKER_COOLDOWN_MS"
       )
     ),
+    toolsets: parseToolsets(env.MCP_TOOLSETS),
+    httpTimeoutMs: Math.max(
+      1000,
+      parsePositiveInt(env.MCP_HTTP_TIMEOUT_MS, 15_000, "MCP_HTTP_TIMEOUT_MS")
+    ),
+    outboundAllowedHosts: [],
+    trustedProxies: parseCsvList(env.MCP_TRUSTED_PROXIES),
+    oauthAllowedAlgs: parseAllowedAlgs(env.MCP_OAUTH_ALLOWED_ALGS),
+    oauthRequireScopes: parseBoolean(env.MCP_OAUTH_REQUIRE_SCOPES, true),
+    httpSessionIdleMs: Math.max(
+      60_000,
+      parsePositiveInt(env.MCP_HTTP_SESSION_IDLE_MS, 30 * 60_000, "MCP_HTTP_SESSION_IDLE_MS")
+    ),
+    httpMaxSessions: Math.max(
+      1,
+      parsePositiveInt(env.MCP_HTTP_MAX_SESSIONS, 100, "MCP_HTTP_MAX_SESSIONS")
+    ),
+    structuredOutput: parseBoolean(env.MCP_STRUCTURED_OUTPUT, true),
   };
+
+  config.outboundAllowedHosts = [
+    ...Object.values(projects).map((p) => p.baseUrl),
+    ...(aiGatewayPublicUrl ? [aiGatewayPublicUrl] : []),
+    ...(config.oauthJwksUri ? [config.oauthJwksUri] : []),
+    ...(config.auditWebhookUrl ? [config.auditWebhookUrl] : []),
+    ...parseCsvList(env.MCP_OUTBOUND_ALLOWED_HOSTS),
+  ];
+
+  // OAuth tokens must be bound to this server: require an audience.
+  if (config.oauthIssuer && !config.oauthAudience) {
+    if (config.publicUrl) {
+      config.oauthAudience = `${config.publicUrl}${config.httpPath}`;
+    } else {
+      throw new Error(
+        "MCP_OAUTH_ISSUER is set but no audience is known. Set MCP_OAUTH_AUDIENCE " +
+          "(the resource identifier your issuer puts in 'aud') or MCP_PUBLIC_URL."
+      );
+    }
+  }
+  if (config.oauthIssuer && !config.oauthJwksUri && !config.trustProxyJwt) {
+    throw new Error(
+      "MCP_OAUTH_ISSUER is set without MCP_OAUTH_JWKS_URI. Set the JWKS URI so token " +
+        "signatures are verified, or set MCP_TRUST_PROXY_JWT=true only behind a proxy that verifies them."
+    );
+  }
 
   // Fail closed: never expose an unauthenticated MCP endpoint beyond loopback by accident.
   if (

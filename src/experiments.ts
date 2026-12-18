@@ -10,6 +10,7 @@
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import type { ProjectContext } from "./langfuse-client.js";
+import { safeFetch } from "./net.js";
 
 export interface ExperimentItemResult {
   datasetItemId: string;
@@ -173,7 +174,7 @@ export function buildExperimentOtlpPayload(
 /** Sends an OTLP JSON payload to the Langfuse OTel endpoint. Throws on non-2xx with status and body. */
 export async function postOtlpTraces(ctx: ProjectContext, payload: Record<string, unknown>): Promise<number> {
   const base = ctx.profile.baseUrl.replace(/\/+$/, "");
-  const res = await fetch(`${base}/api/public/otel/v1/traces`, {
+  const res = await safeFetch(`${base}/api/public/otel/v1/traces`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -191,7 +192,7 @@ export async function postOtlpTraces(ctx: ProjectContext, payload: Record<string
 /** Resolves a dataset's ID by name via the v2 datasets API (needed for `langfuse.experiment.dataset.id`). */
 export async function resolveDatasetId(ctx: ProjectContext, datasetName: string): Promise<string> {
   const base = ctx.profile.baseUrl.replace(/\/+$/, "");
-  const res = await fetch(`${base}/api/public/v2/datasets/${encodeURIComponent(datasetName)}`, {
+  const res = await safeFetch(`${base}/api/public/v2/datasets/${encodeURIComponent(datasetName)}`, {
     headers: {
       Authorization: `Basic ${Buffer.from(`${ctx.profile.publicKey}:${ctx.profile.secretKey}`).toString("base64")}`,
     },

@@ -28,8 +28,34 @@ describe("Streamable HTTP fail-closed startup guard", () => {
       ...base,
       MCP_HTTP_HOST: "0.0.0.0",
       MCP_OAUTH_ISSUER: "https://idp.example.test",
+      MCP_OAUTH_AUDIENCE: "https://mcp.example.test/mcp",
+      MCP_OAUTH_JWKS_URI: "https://idp.example.test/jwks",
     });
     assert.equal(cfg.oauthIssuer, "https://idp.example.test");
+  });
+
+  it("refuses OAuth without a known audience", () => {
+    assert.throws(
+      () =>
+        loadConfig({
+          ...base,
+          MCP_HTTP_HOST: "0.0.0.0",
+          MCP_OAUTH_ISSUER: "https://idp.example.test",
+          MCP_OAUTH_JWKS_URI: "https://idp.example.test/jwks",
+        }),
+      /no audience is known/
+    );
+  });
+
+  it("refuses OAuth without a JWKS URI unless a verifying proxy is trusted", () => {
+    const env = {
+      ...base,
+      MCP_HTTP_HOST: "0.0.0.0",
+      MCP_OAUTH_ISSUER: "https://idp.example.test",
+      MCP_OAUTH_AUDIENCE: "aud",
+    };
+    assert.throws(() => loadConfig(env), /MCP_OAUTH_JWKS_URI/);
+    assert.equal(loadConfig({ ...env, MCP_TRUST_PROXY_JWT: "true" }).trustProxyJwt, true);
   });
 
   it("allows an unauthenticated loopback bind for local development", () => {

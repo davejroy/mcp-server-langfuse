@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import type { ServerConfig } from "../src/config.js";
 import {
+  LegacyApi,
   describeError,
   LangfuseHttpError,
   LangfuseProjectRegistry,
@@ -47,11 +48,14 @@ function makeRegistry(apiVersion: ServerConfig["apiVersion"]): LangfuseProjectRe
 }
 
 function makeCtx(api: Record<string, (...args: unknown[]) => Promise<unknown>> = {}): ProjectContext {
+  const breaker = new CircuitBreaker(5, 1000);
   return {
     name: "default",
     profile: { publicKey: "pk-test", secretKey: "sk-test", baseUrl: "https://langfuse.test/" },
     client: { api } as unknown as ProjectContext["client"],
-    breaker: new CircuitBreaker(5, 1000),
+    legacy: new LegacyApi({ publicKey: "pk-test", secretKey: "sk-test", baseUrl: "https://langfuse.test/" }),
+    breaker,
+    call: (fn) => breaker.execute(() => fn({ timeoutInSeconds: 15, maxRetries: 0 })),
   };
 }
 
@@ -476,9 +480,11 @@ describe("v4 paginated readers", () => {
     );
   });
 
-  it("fetchTrace falls back to the SDK traceGet on Langfuse v3", async () => {
-    stubFetch({});
-    const ctx = makeCtx({ traceGet: async (id) => ({ id, name: "legacy-trace" }) });
+  it("fetchTrace falls back to the legacy v1 trace API on Langfuse v3", async () => {
+    stubFetch({
+      "/api/public/traces/t1": () => [200, { id: "t1", name: "legacy-trace" }],
+    });
+    const ctx = makeCtx();
     const { apiVersion, trace } = await fetchTrace(makeRegistry("auto"), ctx, "t1", RANGE);
     assert.equal(apiVersion, "v1-fallback");
     assert.deepEqual(trace, { id: "t1", name: "legacy-trace" });

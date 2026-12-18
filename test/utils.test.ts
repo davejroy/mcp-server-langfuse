@@ -86,8 +86,12 @@ describe("loadConfig", () => {
       MCP_HTTP_PORT: "4000",
       MCP_RATE_LIMIT_RPM: "60",
       MCP_OAUTH_ISSUER: "https://auth.example.com/application/o/mcp/",
+      MCP_OAUTH_JWKS_URI: "https://auth.example.com/application/o/mcp/jwks/",
       MCP_PUBLIC_URL: "https://mcp.example.com",
     });
+    // Audience defaults to the public MCP endpoint.
+    assert.equal(cfg.oauthAudience, "https://mcp.example.com/mcp");
+    assert.ok(cfg.outboundAllowedHosts.some((h) => h.includes("auth.example.com")));
 
     assert.equal(cfg.defaultProject, "prod");
     assert.deepEqual(Object.keys(cfg.projects).sort(), ["prod", "staging"]);
