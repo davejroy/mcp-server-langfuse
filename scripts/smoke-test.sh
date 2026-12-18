@@ -43,6 +43,23 @@ fi
 AUTH_ARGS=()
 [ -n "${MCP_AUTH_TOKEN:-}" ] && AUTH_ARGS=(-H "Authorization: Bearer ${MCP_AUTH_TOKEN}")
 
+# v3 HTTP is stateful: open a session with initialize, then send its id.
+HDR_FILE="$(mktemp)"
+trap 'rm -f "${HDR_FILE}"' EXIT
+curl -fsS --max-time 10 -X POST "${BASE_URL}/mcp" \
+  "${AUTH_ARGS[@]}" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -D "${HDR_FILE}" -o /dev/null \
+  -d '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke-test","version":"1"}}}' \
+  || fail "initialize failed"
+SESSION_ID="$(grep -i '^mcp-session-id:' "${HDR_FILE}" | awk '{print $2}' | tr -d '\r')"
+[ -n "${SESSION_ID}" ] || fail "initialize did not return an Mcp-Session-Id header"
+AUTH_ARGS+=(-H "Mcp-Session-Id: ${SESSION_ID}" -H "Mcp-Protocol-Version: 2025-06-18")
+curl -fsS --max-time 5 -X POST "${BASE_URL}/mcp" "${AUTH_ARGS[@]}" \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -o /dev/null -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' || true
+
 step "3/5 Listing registered MCP tools (validates Zod schemas)"
 TOOLS_RES="$(curl -fsS --max-time 10 -X POST "${BASE_URL}/mcp" \
   "${AUTH_ARGS[@]}" \

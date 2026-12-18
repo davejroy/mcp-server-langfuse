@@ -9,13 +9,13 @@ This guide maps the NSA **Commercial National Security Algorithm Suite 2.0 (CNSA
 | **Key Establishment** | `ML-KEM-1024` | NIST FIPS 203 | TLS 1.3 edge reverse proxy (Caddy/Nginx/Envoy/OpenSSL 3.5+ or Cloudflare Tunnel) |
 | **Digital Signatures** | `ML-DSA-87` | NIST FIPS 204 | TLS server certificates & OAuth 2.1 IdP signing keys (as ecosystem PKI adopts FIPS 204) |
 | **Symmetric Encryption** | `AES-256-GCM` | NIST FIPS 197 | TLS 1.3 cipher suite (`TLS_AES_256_GCM_SHA384`), Langfuse `ENCRYPTION_KEY`, disk/DB encryption |
-| **Hashing / MAC** | `SHA-384` or `SHA-512` (house standard: `SHA-512`) | NIST FIPS 180-4 | **Implemented in code:** `GovernanceAuditLogger` SHA-512 hash chain & `HitlApprovalManager` HMAC-SHA-512 |
+| **Hashing / MAC** | `SHA-384` or `SHA-512` (house standard: `SHA-512`) | NIST FIPS 180-4 | **Implemented in code:** `GovernanceAuditLogger` SHA-512 hash chain, verified by `verify-audit-chain` |
 | **Software / Container Signing** | `LMS` / `XMSS` (or `ML-DSA-87`) | NIST SP 800-208 | Signing release artifacts and GHCR container images in CI |
 
 ## What Is Implemented Directly in `mcp-server-langfuse`
 
 1. **SHA-512 Hash-Chained Audit Trail (`src/governance.ts`):** Every MCP tool call logged to `MCP_AUDIT_LOG_PATH` hashes arguments and chains `prevHash -> entryHash` using **SHA-512** (CNSA 2.0 compliant). Each entry records `"alg": "sha512"`, and the algorithm is bound into the hashed data. See [Audit chain migration](#audit-chain-migration-sha-384---sha-512).
-2. **HMAC-SHA-512 HITL Approval Nonces (`src/governance.ts`):** High-risk write approval tokens use a 512-bit key and **HMAC-SHA-512**.
+2. **Human approval through MCP elicitation (`src/hitl.ts`):** v3.0 removed the HMAC approval nonces. Production label changes now ask a person through the MCP client, and each decision is written to the SHA-512 audit chain. There is no server secret to manage.
 3. **256-bit+ Token & TLS Posture Audit (`audit-cnsa2-posture` tool):** Verifies `MCP_AUTH_TOKEN` entropy (>= 256 bits), HTTPS enforcement on `LANGFUSE_BASEURL` and `LANGFUSE_AI_GATEWAY_PUBLIC_URL`, audit chain activation, and JWKS cryptographic verification.
 
 ## Audit Chain Migration (SHA-384 -> SHA-512)

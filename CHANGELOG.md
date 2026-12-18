@@ -4,17 +4,49 @@ All notable changes, improvements, and fixes to `mcp-server-langfuse` are docume
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
-## [Unreleased]
+## [3.0.0] - 2026-12-18
 
-### Changed
-- **Audit hash chain now uses SHA-512 (`src/governance.ts`):** New `GovernanceAuditLogger` entries are hashed with SHA-512 and record `"alg": "sha512"`. The argument digest field is renamed from `argsHashSha384` to `argsHash`. The house standard is SHA-512 wherever possible.
-- **HITL approval tokens now use HMAC-SHA-512** with a 512-bit derived key. Tokens are in-memory and single-use, so no migration is needed.
+Breaking release. See [`MIGRATION.md`](MIGRATION.md) for upgrade steps.
+
+### Breaking
+- **Langfuse SDK replaced.** `langfuse` 3.x is gone; the server uses `@langfuse/client` 6.2.0 and `@langfuse/core` 6.2.0 (the Langfuse v4 SDK). Reads that only exist on Langfuse v3 servers (v1 traces and sessions, v1 metrics, legacy dataset run items) go through a small built-in REST client, so Langfuse v3 servers keep working under `LANGFUSE_API_VERSION=auto` or `v1`.
+- **`request-write-approval` removed, `MCP_HITL_SECRET` removed.** The old flow let the agent mint its own approval nonce and never consumed it. Production label changes now ask a person through MCP elicitation (see Added). Clients without elicitation support are refused unless `MCP_ALLOW_PRODUCTION_WRITES=true`.
+- **OAuth is fail-closed.** With `MCP_OAUTH_ISSUER` set, startup needs an audience (`MCP_OAUTH_AUDIENCE`, or derived from `MCP_PUBLIC_URL` + `MCP_HTTP_PATH`) and either `MCP_OAUTH_JWKS_URI` or `MCP_TRUST_PROXY_JWT=true`. Tokens must carry `mcp:read` or `mcp:write` unless `MCP_OAUTH_REQUIRE_SCOPES=false`.
+- **Streamable HTTP is stateful.** Clients send `initialize` first and then the returned `Mcp-Session-Id` header. Standard MCP clients do this already; hand-written `curl` scripts need the handshake (see `scripts/smoke-test.sh`).
+- **`/health` returns only `status`, `server` and `version`.** It no longer lists project profiles, base URLs or settings.
+- **Outbound allowlist.** Outbound calls go only to hosts derived from the configuration. Add any other host your deployment needs to `MCP_OUTBOUND_ALLOWED_HOSTS`.
+- **`X-Forwarded-For` ignored by default.** Rate limits key on the TCP peer unless it is listed in `MCP_TRUSTED_PROXIES`.
 
 ### Added
-- **`verifyAuditChain` / `verifyAuditLogFile`:** These verify mixed legacy SHA-384 and SHA-512 chains, and reject a SHA-512 to SHA-384 downgrade.
+- **Toolsets.** Tools are grouped into `platform`, `prompts`, `skills`, `observability`, `evaluation`, `datasets` and `governance`; `MCP_TOOLSETS` picks which to expose. A tool catalog (`src/tools/catalog.ts`) is the single source of truth, and registration fails if code and catalog disagree.
+- **Tool annotations and titles** on every tool (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), via `registerTool`.
+- **`structuredContent`** on object results (`MCP_STRUCTURED_OUTPUT`, default on), redacted like the text block.
+- **Human approval through MCP elicitation (`src/hitl.ts`).** `create-prompt` and `promote-prompt-label` ask a person before assigning `production`; the person must tick approve and type the prompt name. Every decision is audit-logged as `hitl:<action>`.
+- **New tools:** `list-annotation-queues`, `add-to-annotation-queue`, `add-comment`, `verify-audit-chain` (34 tools in all).
+- **Native Skills API** for `list-skills` and `get-skill`, falling back to prompts tagged `skill` on older Langfuse servers.
+- **OAuth scopes.** `mcp:read` tokens get a read-only tool list; `mcp:write` tokens get everything.
+- **Stateful HTTP sessions** bound to the authenticated caller, with idle eviction (`MCP_HTTP_SESSION_IDLE_MS`) and a cap (`MCP_HTTP_MAX_SESSIONS`).
+- **Outbound policy (`src/net.ts`).** Every outbound request has a timeout (`MCP_HTTP_TIMEOUT_MS`), a host allowlist, the metadata-address block and no automatic redirects.
+- **`verify-audit` CLI subcommand** (`mcp-server-langfuse verify-audit <file>`) and `--version`.
+- **SHA-512 audit chain** (from the Unreleased 2.x work): new entries use SHA-512 with `"alg": "sha512"` and `argsHash`; `verifyAuditChain` / `verifyAuditLogFile` verify mixed legacy SHA-384 and SHA-512 chains and reject downgrades. The logger resumes from the log tail and writes one `alg-transition` entry after a legacy tip.
+- **Audit sink health.** File and webhook failures are counted, logged to stderr and reported by `audit-cnsa2-posture` and `verify-audit-chain`.
+- Tests: in-process server tests over `InMemoryTransport` (catalog, toolsets, read-only gating, structured output, every approval path), OAuth (scopes, audience, `nbf`, algorithm pinning, key binding, forged signatures), egress policy, `X-Forwarded-For` handling and rate-limiter eviction. 97 tests.
 
-### Migration
-- Existing SHA-384 audit logs keep verifying. On start-up the logger resumes from the log tail. If the tail is a legacy entry, it writes one `alg-transition` entry linked to the legacy SHA-384 tip, then continues in SHA-512. Entries with no `alg` field are treated as legacy SHA-384. Webhook/SIEM parsers should read `alg` and `argsHash`. See `docs/CNSA-2.0-HARDENING.md`.
+### Changed
+- `server.ts` split into seven toolset modules under `src/tools/`; HTTP serving moved to `src/http.ts`.
+- `audit-cnsa2-posture` reports outbound policy, approval mode, OAuth pinning and audit sink failures.
+- Rate-limit buckets are evicted once full and capped in number.
+- JWKS keys are refetched (at most once a minute) when a token names an unknown `kid`.
+- Host/Origin checks run before authentication and session lookup.
+- GitHub Actions pinned to commit SHAs (checkout v7.0.1, setup-node v7.2.0, setup-buildx v4.4.1, metadata v6.2.0, login v4.8.0, build-push v7.4.0); checkouts no longer persist credentials; release images carry an SBOM and `mode=max` provenance.
+- Docker base image pinned by digest: `node:26.15.1-alpine@sha256:5f34ae84...1e33`. Node `>=22.20.0`.
+
+### Fixed
+- Approval nonces could be minted by the agent itself and replayed (removed with the nonce flow).
+- No outbound request had a timeout; a hung Langfuse or webhook could hold a tool call forever.
+- JWTs were accepted without `nbf`, without an audience when none was configured, and with any key regardless of algorithm.
+- A client could pick its own rate-limit key with `X-Forwarded-For`; rate-limit memory grew with every distinct key.
+- Audit webhook failures and non-2xx responses were silently ignored.
 
 ## [2.2.0] - 2026-12-10
 
