@@ -39,6 +39,7 @@ Breaking release. See [`MIGRATION.md`](MIGRATION.md) for upgrade steps.
 - JWKS keys are refetched (at most once a minute) when a token names an unknown `kid`.
 - Host/Origin checks run before authentication and session lookup.
 - GitHub Actions pinned to commit SHAs (checkout v7.0.1, setup-node v7.2.0, setup-buildx v4.4.1, metadata v6.2.0, login v4.8.0, build-push v7.4.0); checkouts no longer persist credentials; release images carry an SBOM and `mode=max` provenance.
+- `@modelcontextprotocol/sdk` 1.32.3; TypeScript 7.1.2 (tsconfig now lists `"types": ["node"]`, which TS 7 requires). `@types/node` stays on the 22 line to match the minimum supported Node.
 - Docker base image pinned by digest: `node:26.15.1-alpine@sha256:5f34ae84...1e33`. Node `>=22.20.0`.
 
 ### Fixed
