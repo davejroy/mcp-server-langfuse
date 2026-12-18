@@ -38,8 +38,15 @@ export function isBlockedMetadataHost(urlString: string): boolean {
       host === "169.254.169.254" ||
       host === "metadata.google.internal" ||
       host === "metadata.goog" ||
+      host === "0.0.0.0" ||
+      host === "::" ||
       host.startsWith("169.254.") ||
-      host.startsWith("fe80:")
+      host.startsWith("fe80:") ||
+      // IPv4-mapped IPv6 link-local (URL normalizes ::ffff:169.254.x.y to hex)
+      host.startsWith("::ffff:169.254.") ||
+      host.startsWith("::ffff:a9fe:") ||
+      // AWS IMDS over IPv6
+      host === "fd00:ec2::254"
     ) {
       return true;
     }
@@ -57,7 +64,9 @@ export function serializeSafePayload(
   payload: unknown,
   options: { redact: boolean; maxChars: number }
 ): string {
-  let text = JSON.stringify(payload, null, 2);
+  // Truncate oversized string fields *before* stringifying so a single huge
+  // trace input/output cannot multiply peak memory (pretty-print + redact).
+  let text = JSON.stringify(truncateLongStrings(payload, options.maxChars), null, 2) ?? "null";
   if (options.redact) {
     text = redactSecrets(text);
   }
@@ -66,4 +75,47 @@ export function serializeSafePayload(
     return `${truncated}\n\n... [TRUNCATED: response exceeded ${options.maxChars} chars; narrow your time range, limit, or filters.]`;
   }
   return text;
+}
+
+/** Marker appended to string fields shortened by {@link truncateLongStrings}. */
+export const FIELD_TRUNCATION_MARKER = "...[TRUNCATED_FIELD]";
+
+/**
+ * Returns a copy of `value` in which every string longer than `maxChars` is
+ * cut with a marker. Iterative (no recursion) and cycle-safe.
+ */
+export function truncateLongStrings(value: unknown, maxChars: number): unknown {
+  const cut = (s: string) =>
+    s.length > maxChars ? `${s.slice(0, maxChars)}${FIELD_TRUNCATION_MARKER}` : s;
+  if (typeof value === "string") return cut(value);
+  if (value === null || typeof value !== "object") return value;
+  const seen = new WeakSet<object>();
+  const rootOut: unknown = Array.isArray(value) ? [] : {};
+  const stack: Array<{ src: object; dst: Record<string, unknown> | unknown[] }> = [
+    { src: value as object, dst: rootOut as Record<string, unknown> },
+  ];
+  while (stack.length > 0) {
+    const { src, dst } = stack.pop()!;
+    if (seen.has(src)) continue;
+    seen.add(src);
+    for (const [k, raw] of Object.entries(src)) {
+      const v =
+        raw !== null && typeof raw === "object" && typeof (raw as { toJSON?: unknown }).toJSON === "function"
+          ? (raw as { toJSON: () => unknown }).toJSON()
+          : raw;
+      let out: unknown = v;
+      if (typeof v === "string") out = cut(v);
+      else if (v !== null && typeof v === "object") {
+        if (seen.has(v)) {
+          out = "[Circular]";
+        } else {
+          out = Array.isArray(v) ? [] : {};
+          stack.push({ src: v as object, dst: out as Record<string, unknown> });
+        }
+      }
+      if (Array.isArray(dst)) dst[Number(k)] = out;
+      else Object.defineProperty(dst, k, { value: out, enumerable: true, writable: true, configurable: true });
+    }
+  }
+  return rootOut;
 }

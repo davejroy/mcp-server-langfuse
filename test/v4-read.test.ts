@@ -588,18 +588,81 @@ describe("datasetItemFromTrace", () => {
 
   it("builds a structured failure case when no observation has input", () => {
     const r = datasetItemFromTrace({
-      name: "RunWorkflow:SIOSLeaderTaskV2",
+      name: "RunWorkflow:DemoLeaderTaskV2",
       input: null,
       observations: [
-        { type: "SPAN", name: "RunWorkflow:SIOSLeaderTaskV2", input: null },
+        { type: "SPAN", name: "RunWorkflow:DemoLeaderTaskV2", input: null },
         { type: "GENERATION", name: "litellm_request", level: "ERROR", statusMessage: "all models failed" },
       ],
     });
     assert.equal(r.inputSource, "structured-case");
     const input = r.input as { errorCount: number; steps: string[]; errors: { statusMessage: string }[] };
     assert.equal(input.errorCount, 1);
-    assert.deepEqual(input.steps, ["RunWorkflow:SIOSLeaderTaskV2", "litellm_request"]);
+    assert.deepEqual(input.steps, ["RunWorkflow:DemoLeaderTaskV2", "litellm_request"]);
     assert.equal(input.errors[0].statusMessage, "all models failed");
     assert.notEqual(r.input, undefined);
+  });
+});
+
+describe("bounded pagination guardrails", () => {
+  it("stops when the upstream repeats the same cursor (no infinite loop)", async () => {
+    const calls = stubFetch({
+      "/api/public/v2/observations": () => [200, { data: [v2Row({ id: "x" })], meta: { cursor: "same" } }],
+    });
+    const res = await fetchObservationRows(
+      makeRegistry("auto"),
+      makeCtx(),
+      { range: RANGE, fields: "core,basic" },
+      { maxRows: 1000, pageSize: 1, cursor: "same", fallback: async () => ({ data: [] }) }
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(res.data.length, 1);
+  });
+
+  it("stops on an empty page that still carries a cursor", async () => {
+    let n = 0;
+    const calls = stubFetch({
+      "/api/public/v2/observations": () => [200, { data: [], meta: { cursor: `c${++n}` } }],
+    });
+    await fetchObservationRows(
+      makeRegistry("auto"),
+      makeCtx(),
+      { range: RANGE, fields: "core,basic" },
+      { maxRows: 1000, fallback: async () => ({ data: [] }) }
+    );
+    assert.equal(calls.length, 1);
+  });
+
+  it("honours the registry maxPages / maxRows caps", async () => {
+    let n = 0;
+    const calls = stubFetch({
+      "/api/public/v2/observations": () => [200, { data: [v2Row({ id: String(++n) })], meta: { cursor: `c${n}` } }],
+    });
+    const registry = makeRegistry("auto");
+    Object.assign(registry, { maxPages: 3, maxRows: 2 });
+    const res = await fetchObservationRows(
+      registry,
+      makeCtx(),
+      { range: RANGE, fields: "core,basic" },
+      { maxRows: 1000, pageSize: 1, fallback: async () => ({ data: [] }) }
+    );
+    assert.equal(calls.length, 2, "maxRows=2 with 1 row per page");
+    assert.equal(res.data.length, 2);
+
+    n = 0;
+    const calls2: unknown[] = [];
+    stubFetch(
+      { "/api/public/v2/observations": () => [200, { data: [v2Row({ id: String(++n) })], meta: { cursor: `d${n}` } }] },
+      calls2 as never
+    );
+    Object.assign(registry, { maxPages: 3, maxRows: 100 });
+    const res2 = await fetchObservationRows(
+      registry,
+      makeCtx(),
+      { range: RANGE, fields: "core,basic" },
+      { maxRows: 100, pageSize: 1, fallback: async () => ({ data: [] }) }
+    );
+    assert.equal(calls2.length, 3, "maxPages=3");
+    assert.equal(res2.cursor, "d3");
   });
 });

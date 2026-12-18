@@ -77,6 +77,12 @@ if [ -z "${MCP_TOK}" ]; then
   fi
   ok "Generated a 256-bit MCP_AUTH_TOKEN (stored only in chmod 600 .env)."
 fi
+# Separate 256-bit key that MACs audit entries and signs webhook deliveries.
+if command -v openssl >/dev/null 2>&1; then
+  AUDIT_KEY="$(openssl rand -hex 32)"
+else
+  AUDIT_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+fi
 
 # 5. Write .env (chmod 600) and docker-compose.override.yml
 mkdir -p "${REPO_DIR}/audit"
@@ -99,9 +105,10 @@ MCP_ALLOW_PRODUCTION_WRITES=false
 MCP_REDACT_SECRETS=true
 MCP_SELF_TRACE=true
 MCP_AUDIT_LOG_PATH=/app/audit/mcp-audit.jsonl
+MCP_AUDIT_HMAC_KEY=${AUDIT_KEY}
 ENV
 chmod 600 "${REPO_DIR}/.env"
-unset LF_PK LF_SK MCP_TOK
+unset LF_PK LF_SK MCP_TOK AUDIT_KEY
 ok "Wrote .env (permissions 600)."
 
 cat <<YAML > "${REPO_DIR}/docker-compose.override.yml"
@@ -118,6 +125,7 @@ $( [ -n "${CA_PATH}" ] && printf '      NODE_EXTRA_CA_CERTS: /certs/custom-ca.cr
       MCP_REDACT_SECRETS: \${MCP_REDACT_SECRETS:-true}
       MCP_SELF_TRACE: \${MCP_SELF_TRACE:-true}
       MCP_AUDIT_LOG_PATH: /app/audit/mcp-audit.jsonl
+      MCP_AUDIT_HMAC_KEY: \${MCP_AUDIT_HMAC_KEY:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
 YAML

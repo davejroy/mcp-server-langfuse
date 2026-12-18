@@ -1,10 +1,8 @@
-# Langfuse MCP Server (`@davejroy/mcp-server-langfuse`)
+# Langfuse MCP Server (`mcp-server-langfuse`)
 
-A standalone Model Context Protocol (MCP) server for **self-hosted and Cloud Langfuse** deployments. It runs locally over `stdio` for Claude Desktop, Claude Code and Codex, or as a self-hosted **Streamable HTTP** service with your own Bearer or OAuth 2.1 auth for ChatGPT and remote agents. On top of prompt management it adds bounded trace and observation reads, daily cost metrics, scoring, trace-to-dataset regression pipelines, AI Gateway diagnostics, and a set of agentic governance tools (anomaly detection, spend forecasting, policy scans, SHA-384 hash-chained audit logging, human-in-the-loop write approvals).
+An enhanced Model Context Protocol (MCP) server for **self-hosted and Cloud Langfuse** deployments. It extends the original prompt-only MCP server with full prompt lifecycle automation, bounded trace/observation observability, daily cost/usage analytics, evaluation scoring, trace-to-dataset regression pipelines, self-hosted AI Gateway diagnostics, and dual **`stdio` + Streamable HTTP** transports for **Claude Desktop, Claude Code, OpenAI Codex, and ChatGPT**.
 
-> **About the original repository.** This project started as a fork of [`langfuse/mcp-server-langfuse`](https://github.com/langfuse/mcp-server-langfuse) by Marc Klingen and the Langfuse team. Langfuse archived that repository on 2026-11-26 in favor of the MCP server built into Langfuse at `<LANGFUSE_BASEURL>/api/public/mcp` ([docs](https://langfuse.com/docs/api-and-data-platform/features/mcp-server)). This fork continues as an independent project under the same MIT license.
->
-> **When to use which.** Use Langfuse's built-in endpoint when you want Langfuse's own, officially maintained tool set over HTTPS with a project API key. Use this server when you need local `stdio` transport, a self-hosted HTTP endpoint with your own auth token, OAuth 2.1 or allowlisted hosts, `check-ai-gateway` for a self-hosted AI Gateway, or the governance and audit tooling. The two can run side by side.
+> **Note on Langfuse's built-in MCP server:** Newer Langfuse deployments also include a built-in MCP endpoint at `<LANGFUSE_BASEURL>/api/public/mcp`. This custom server remains ideal when you want local `stdio` access, self-hosted Docker/VPS Streamable HTTP hosting with custom Bearer auth, AI Gateway diagnostics (`check-ai-gateway`), or opinionated automations like `promote-trace-to-dataset` and `audit-langfuse-health`.
 
 ## 60-Second Guided Setup (Docker — Recommended)
 
@@ -22,37 +20,73 @@ To re-run the verification checks at any time (works with `.env` or `infisical r
 ./scripts/smoke-test.sh
 ```
 
-## Tool Catalog (31 Tools, 4 Resources, Native MCP Prompts)
+## Tool Catalog (30 Tools + Native MCP Prompts + Resources)
 
 | Category | Tools / Capabilities | Purpose |
 | --- | --- | --- |
-| **Native MCP Prompts** | `prompts/list`, `prompts/get` | Cached, concurrency-bounded prompt discovery and variable compilation |
-| **MCP Resources** | `langfuse://health`, `langfuse://prompts/{name}/{label}`, `langfuse://traces/{traceId}`, `langfuse://datasets/{name}` | Addressable read-only resources for clients that support them |
-| **Prompt Lifecycle** | `get-prompts`, `get-prompt`, `diff-prompt-versions`, `create-prompt`*, `promote-prompt-label`* | Filter by label/tag, inspect model `config` and lint warnings, diff versions, create versions, promote or roll back labels |
-| **Skills** | `list-skills`, `get-skill` | Progressive discovery and loading of versioned skills tagged in Langfuse |
-| **Observability** | `list-traces`, `get-trace`, `list-observations`, `list-sessions`, `get-session`, `get-daily-metrics` | Bounded-window trace, span and generation inspection, multi-turn sessions, daily cost and token metrics (v4 Metrics API with v1 fallback) |
-| **Evaluations** | `create-score`*, `list-scores`, `list-score-configs` | Attach `NUMERIC`/`CATEGORICAL`/`BOOLEAN` scores and inspect ScoreConfig schemas |
-| **Datasets & Experiments** | `list-datasets`, `list-dataset-runs`, `promote-trace-to-dataset`*, `run-dataset-experiment`* | Turn production traces into regression dataset items linked via `sourceTraceId`; run a prompt version against a dataset through the AI Gateway |
-| **Agentic Governance** | `detect-agent-anomalies`, `analyze-reasoning-efficiency`, `forecast-spend-burn-rate`, `scan-traces-for-policy-violations`, `trace-agent-handoffs`, `audit-evaluator-drift`, `request-write-approval` | Loop and cost anomaly detection, reasoning-token efficiency, burn-rate forecasts, policy scans, multi-agent handoff tracing, evaluator drift, HMAC-SHA-384 human-in-the-loop approval nonces |
-| **Self-Hosted Ops** | `list-projects`, `check-ai-gateway`, `audit-langfuse-health`, `audit-cnsa2-posture` | Multi-project profiles, AI Gateway TLS and model checks, Langfuse config and telemetry hygiene, CNSA 2.0 crypto posture |
+| **Native MCP Prompts** | `prompts/list`, `prompts/get` | Cached, concurrency-bounded prompt discovery & variable compilation |
+| **Resources** | `langfuse://health`, `langfuse://prompts/{name}/{label}`, `langfuse://traces/{traceId}`, `langfuse://datasets/{name}` | Read-only context (honours `MCP_ENABLED_TOOLS`, audited) |
+| **Projects** | `list-projects` | Multi-project / environment profiles |
+| **Prompt Lifecycle** | `get-prompts`, `get-prompt`, `create-prompt`, `promote-prompt-label`, `diff-prompt-versions` | Filter by label/tag, inspect model `config` + lint warnings, create versions, promote/rollback labels |
+| **Skills** | `list-skills`, `get-skill` | Progressive discovery of versioned skills stored as prompts |
+| **Observability** | `list-traces`, `get-trace`, `list-observations`, `list-sessions`, `get-session`, `get-daily-metrics`, `trace-agent-handoffs` | Bounded-window trace/span/generation inspection, sessions, daily cost & token metrics |
+| **Evaluations** | `create-score`, `list-scores`, `list-score-configs`, `audit-evaluator-drift` | Scores, ScoreConfig schemas, evaluator drift |
+| **Datasets** | `list-datasets`, `list-dataset-runs`, `promote-trace-to-dataset`, `run-dataset-experiment` | Regression datasets from production traces, experiment runs |
+| **Self-Hosted Ops** | `check-ai-gateway`, `audit-langfuse-health` | AI Gateway TLS/models and Langfuse config hygiene |
+| **Agent Governance** | `detect-agent-anomalies`, `analyze-reasoning-efficiency`, `forecast-spend-burn-rate`, `scan-traces-for-policy-violations`, `audit-cnsa2-posture` | Loop/cost anomalies, policy scans, deployment crypto posture |
 
-`*` write tools. All five are removed when `MCP_READ_ONLY=true`, and `MCP_ENABLED_TOOLS` can allowlist any subset. Writes to the `production` label are blocked unless `MCP_ALLOW_PRODUCTION_WRITES=true`.
+Write tools (`create-prompt`, `promote-prompt-label`, `create-score`, `promote-trace-to-dataset`, `run-dataset-experiment`) carry MCP `destructiveHint`/`idempotentHint` annotations, are removed by `MCP_READ_ONLY=true`, and can be gated behind a human approval token (see below). Read tools are annotated `readOnlyHint: true`.
 
-## Security Defaults
+## Security & Robustness Guardrails (v2.3)
 
-- **Fail-closed HTTP.** Streamable HTTP refuses to start on a non-loopback host unless `MCP_AUTH_TOKEN` or `MCP_OAUTH_ISSUER` is set. `MCP_ALLOW_UNAUTHENTICATED_HTTP=true` overrides this for trusted private networks only.
-- **DNS-rebinding protection.** Host and Origin headers are checked. Loopback binds allow `127.0.0.1:<port>` and `localhost:<port>`; non-loopback binds derive the allowed Host from `MCP_PUBLIC_URL`. Set `MCP_ALLOWED_HOSTS` / `MCP_ALLOWED_ORIGINS` (comma-separated) when a reverse proxy rewrites the Host header. A mismatch returns `403`.
-- **Constant-time Bearer compare**, native JWKS JWT verification (RS256/384/512, ES256/384/512), RFC 9728 protected-resource metadata for OAuth 2.1 clients.
-- **Outbound SSRF guard** against cloud metadata and link-local addresses, **secret redaction** in tool output, **response truncation**, per-client **rate limiting** (HTTP 429) and per-project **circuit breakers**.
-- **Audit trail.** `MCP_AUDIT_LOG_PATH` writes a SHA-384 hash-chained JSONL log of every tool call; `MCP_AUDIT_WEBHOOK_URL` streams entries to a SIEM.
+Full details: [`docs/SECURITY-GUARDRAILS.md`](docs/SECURITY-GUARDRAILS.md).
 
-See [`SECURITY.md`](SECURITY.md) for the reporting policy and [`.env.example`](.env.example) for every setting.
+- **HTTP refuses to start without authentication** (`MCP_AUTH_TOKEN` or `MCP_OAUTH_ISSUER`) on any bind address, unless `MCP_ALLOW_UNAUTHENTICATED=true` (for a proxy that enforces auth itself).
+- **DNS-rebinding / CSRF protection:** `Host` and `Origin` are validated (`MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS`); `Content-Type` must be exactly `application/json`.
+- **Limits everywhere:** body size, JSON depth/keys, batch size (20, each message rate-limited), per-tool timeout with cancellation of upstream requests, upstream response size and concurrency, pagination pages/rows, session count + idle eviction, in-flight requests, server header/request/keep-alive timeouts.
+- **Crash safety:** every tool/prompt/resource handler is wrapped (errors become redacted `isError` results), process-level `unhandledRejection`/`uncaughtException` guards, `SIGTERM` drain with a hard deadline, `/health` (liveness, minimal) vs `/ready` (readiness).
+- **Untrusted content:** Langfuse-sourced output is wrapped in `<untrusted-langfuse-data>` delimiters (`MCP_MARK_UNTRUSTED`), secrets are redacted, sizes capped.
+- **Human-in-the-loop writes:** with `MCP_REQUIRE_WRITE_APPROVAL=true`, write tools need a single-use HMAC-SHA-512 token that only a human can mint, out-of-band, with `MCP_APPROVAL_SECRET`:
+  ```bash
+  docker exec -it mcp-server-langfuse node build/src/approve.js \
+    --action promote-prompt-label --target 'default:my-prompt:v4->production'
+  ```
+- **Tamper-evident audit:** SHA-512 hash chain (legacy SHA-384 logs still verify), optional `MCP_AUDIT_HMAC_KEY` MAC per entry and signed webhook deliveries (`X-Audit-Signature: sha512=<hex>`), actor recorded per entry.
+
+### Guardrail environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MCP_ALLOW_UNAUTHENTICATED` | `false` | Allow HTTP without `MCP_AUTH_TOKEN`/OAuth (only behind an authenticating proxy) |
+| `MCP_ALLOWED_HOSTS` | loopback names on a loopback bind; any on `0.0.0.0` | Comma list of accepted `Host` names |
+| `MCP_ALLOWED_ORIGINS` | `MCP_CORS_ORIGIN` | Comma list of accepted browser `Origin`s |
+| `MCP_TRUST_PROXY` | `false` | Use `X-Forwarded-For` for rate-limit keys (only behind a proxy that overwrites it) |
+| `MCP_TOOL_TIMEOUT_MS` | `60000` | Per-tool deadline (upstream requests are aborted) |
+| `MCP_UPSTREAM_TIMEOUT_MS` | `30000` | Per-request upstream timeout |
+| `MCP_MAX_UPSTREAM_RESPONSE_BYTES` | `8388608` | Upstream response body cap |
+| `MCP_MAX_UPSTREAM_CONCURRENCY` | `32` | Process-wide concurrent outbound requests |
+| `MCP_MAX_PAGES` / `MCP_MAX_ROWS` | `50` / `5000` | Pagination bounds |
+| `MCP_MAX_RESPONSE_CHARS` / `MCP_REDACT_SECRETS` | `64000` / `true` | Output size cap and redaction for every tool |
+| `MCP_MARK_UNTRUSTED` | `true` | Wrap Langfuse data in untrusted-data delimiters |
+| `MCP_HTTP_MAX_BODY_BYTES` | `1048576` | Request body cap |
+| `MCP_HTTP_HEADERS_TIMEOUT_MS` / `MCP_HTTP_REQUEST_TIMEOUT_MS` / `MCP_HTTP_KEEPALIVE_TIMEOUT_MS` | `15000` / `60000` / `5000` | Node HTTP server timeouts |
+| `MCP_HTTP_MAX_INFLIGHT` | `64` | Concurrent MCP requests before `503` |
+| `MCP_HTTP_SESSION_MODE` | `stateless` | `stateless` or `stateful` (SSE + sessions) |
+| `MCP_HTTP_MAX_SESSIONS` / `MCP_HTTP_SESSION_IDLE_MS` | `100` / `900000` | Stateful session cap and idle eviction |
+| `MCP_SHUTDOWN_TIMEOUT_MS` | `10000` | Hard deadline for graceful drain |
+| `MCP_REQUIRE_WRITE_APPROVAL` | `false` | Require an out-of-band approval token for write tools |
+| `MCP_APPROVAL_SECRET` | – | Key for approval tokens (>= 32 chars, distinct from `MCP_AUTH_TOKEN`) |
+| `MCP_PROTECTED_LABELS` | – | Extra labels guarded like `production` (the `LANGFUSE_DEFAULT_LABEL` is always protected) |
+| `MCP_AUDIT_HMAC_KEY` | – | MAC key for audit entries and webhook signatures |
+| `MCP_OAUTH_AUDIENCE` | `MCP_PUBLIC_URL` + `MCP_HTTP_PATH` | Required audience in OAuth mode |
 
 ## Build & Test
 
+Requires Node.js >= 22.20 (Node 24 recommended: it ships OpenSSL 3.5.x).
+
 ```bash
-npm install
-npm run build
+npm ci --ignore-scripts
+npm run typecheck
 npm test
 ```
 
@@ -105,8 +139,4 @@ ChatGPT web requires an HTTPS Streamable HTTP endpoint. Deploy the included `Doc
 
 ## Contributing
 
-See [`CHANGELOG.md`](CHANGELOG.md) for the full list of improvements and fixes, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for branching, Conventional Commits, testing, and PR guidelines. Security issues go through [`SECURITY.md`](SECURITY.md), not public issues.
-
-## License
-
-MIT. Copyright (c) 2025 Langfuse for the original code; later changes copyright their contributors. See [`LICENSE`](LICENSE).
+See [`CHANGELOG.md`](CHANGELOG.md) for the full list of improvements and fixes, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for branching, Conventional Commits, testing, and PR guidelines.

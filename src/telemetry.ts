@@ -8,6 +8,8 @@
  */
 
 import crypto from "node:crypto";
+import { boundedFetch } from "./guardrails.js";
+import { redactSecrets } from "./security.js";
 
 export interface SelfTracerOptions {
   enabled: boolean;
@@ -50,7 +52,9 @@ export class SelfTracer {
       return await fn();
     } catch (err) {
       statusCode = 2;
-      errorMessage = err instanceof Error ? err.message : String(err);
+      errorMessage = redactSecrets(
+        err instanceof Error ? err.message : String(err)
+      ).slice(0, 1000);
       throw err;
     } finally {
       const endNs = BigInt(Date.now()) * 1_000_000n;
@@ -129,7 +133,7 @@ export class SelfTracer {
     };
 
     try {
-      await fetch(this.otlpEndpoint, {
+      const res = await boundedFetch(this.otlpEndpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -138,6 +142,7 @@ export class SelfTracer {
         },
         body: JSON.stringify(payload),
       });
+      await res.body?.cancel();
     } catch {
       // Never allow self-tracing export errors to break MCP tool responses.
     }

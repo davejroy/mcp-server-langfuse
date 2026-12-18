@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Only the latest released minor version (currently 2.2.x) receives security fixes.
+Only the latest released minor version (currently 2.3.x) receives security fixes.
 
 ## Reporting a vulnerability
 

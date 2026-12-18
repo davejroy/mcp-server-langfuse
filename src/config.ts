@@ -60,24 +60,16 @@ export interface ServerConfig {
   oauthJwksUri?: string;
   /** Optional OAuth 2.1 expected audience. */
   oauthAudience?: string;
-  /** Optional JSONL file path for SHA-384 hash-chained governance audit logs. */
+  /** Optional JSONL file path for SHA-512 hash-chained governance audit logs (legacy SHA-384 chains are resumed via an alg-transition entry). */
   auditLogPath?: string;
   /** Optional webhook URL (e.g. SIEM/Wazuh) for streaming governance audit entries. */
   auditWebhookUrl?: string;
-  /** Optional seed for HMAC-SHA-384 HITL approval tokens. */
-  hitlSecret?: string;
   /** Optional public HTTPS origin for RFC 9728 protected resource metadata. */
   publicUrl?: string;
   /** Must be true ONLY when an upstream reverse proxy verifies JWT signatures. */
   trustProxyJwt: boolean;
   /** Optional explicit CORS origin (no wildcard '*' emitted by default). */
   corsOrigin?: string;
-  /** Allowed Host header values for DNS-rebinding protection (empty disables the check). */
-  allowedHosts: string[];
-  /** Allowed Origin header values for DNS-rebinding protection (empty disables the check). */
-  allowedOrigins: string[];
-  /** Must be true to serve Streamable HTTP on a non-loopback host with no Bearer token or OAuth issuer. */
-  allowUnauthenticatedHttp: boolean;
   /** When false (default), blocks creating/promoting prompts directly to 'production'. */
   allowProductionWrites: boolean;
   /** When true (default), redacts common secrets from tool outputs and errors. */
@@ -90,6 +82,91 @@ export interface ServerConfig {
   circuitBreakerThreshold: number;
   /** Cooldown window in milliseconds before half-opening the circuit breaker. */
   circuitBreakerCooldownMs: number;
+
+  // --- v2.3 crash / resource guardrails -----------------------------------
+  /** Hard execution budget per MCP tool call (ms). */
+  toolTimeoutMs: number;
+  /** Timeout for each upstream HTTP request to Langfuse / the AI Gateway (ms). */
+  upstreamTimeoutMs: number;
+  /** Maximum upstream response body size before it is discarded (bytes). */
+  maxUpstreamResponseBytes: number;
+  /** Maximum pages followed by a single cursor-paginated read. */
+  maxPages: number;
+  /** Maximum rows collected by a single paginated read. */
+  maxRows: number;
+  /** Maximum HTTP request body size (bytes). */
+  httpMaxBodyBytes: number;
+  /** Node http.Server headersTimeout (ms). */
+  httpHeadersTimeoutMs: number;
+  /** Node http.Server requestTimeout (ms): time to receive the whole request. */
+  httpRequestTimeoutMs: number;
+  /** Node http.Server keepAliveTimeout (ms). */
+  httpKeepAliveTimeoutMs: number;
+  /** Maximum concurrently processed MCP HTTP requests (503 beyond). */
+  httpMaxInflight: number;
+  /** "stateless" (default; new server per request) or "stateful" (Mcp-Session-Id). */
+  httpSessionMode: "stateless" | "stateful";
+  /** Maximum concurrent MCP sessions in stateful mode. */
+  httpMaxSessions: number;
+  /** Idle time after which a stateful session is evicted (ms). */
+  httpSessionIdleMs: number;
+  /** Allowed Host header values (DNS-rebinding protection). Empty = default policy. */
+  allowedHosts: string[];
+  /** Allowed Origin header values. Requests with any other Origin are rejected. */
+  allowedOrigins: string[];
+  /** Escape hatch: allow HTTP mode without any auth (MCP_ALLOW_UNAUTHENTICATED). */
+  allowUnauthenticated: boolean;
+  /** Honour X-Forwarded-For (only behind a proxy that overwrites it). */
+  trustProxy: boolean;
+  /** Secret for out-of-band HMAC-SHA-512 approval tokens (MCP_APPROVAL_SECRET). */
+  approvalSecret?: string;
+  /** Key for HMAC-SHA-512 audit-entry MACs and webhook signatures. */
+  auditHmacKey?: string;
+  /** Labels guarded by MCP_ALLOW_PRODUCTION_WRITES (lower-case). */
+  protectedLabels: string[];
+  /** Max concurrent outbound upstream requests (process-wide). */
+  maxUpstreamConcurrency: number;
+  /** Wrap Langfuse-sourced tool output in untrusted-data delimiters. */
+  markUntrusted: boolean;
+  /** When true, write tools require a single-use HITL approval token. */
+  requireWriteApproval: boolean;
+  /** Graceful shutdown deadline before a forced exit (ms). */
+  shutdownTimeoutMs: number;
+}
+
+/** True when `host` is a loopback bind address or name. */
+export function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return (
+    h === "localhost" ||
+    h === "::1" ||
+    h === "0:0:0:0:0:0:0:1" ||
+    /^127(?:\.\d{1,3}){3}$/.test(h)
+  );
+}
+
+function parseList(raw: string | undefined): string[] {
+  if (!raw?.trim()) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function boundedInt(
+  raw: string | undefined,
+  fallback: number,
+  name: string,
+  min: number,
+  max: number
+): number {
+  const v = parsePositiveInt(raw, fallback, name);
+  if (v < min || v > max) {
+    throw new Error(
+      `Invalid environment variable ${name}=${v}: expected an integer between ${min} and ${max}.`
+    );
+  }
+  return v;
 }
 
 function parsePositiveInt(
@@ -112,20 +189,6 @@ function parsePositiveInt(
 function parseBoolean(raw: string | undefined, fallback = false): boolean {
   if (raw === undefined || raw.trim() === "") return fallback;
   return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
-}
-
-function parseCsvList(raw: string | undefined): string[] {
-  if (!raw || raw.trim() === "") return [];
-  return raw
-    .split(",")
-    .map((v) => v.trim())
-    .filter(Boolean);
-}
-
-/** True for 127.0.0.0/8, ::1, and "localhost" bind addresses. */
-export function isLoopbackHost(host: string): boolean {
-  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  return h === "localhost" || h === "::1" || h.startsWith("127.");
 }
 
 function validateUrl(url: string, name: string): string {
@@ -243,28 +306,8 @@ export function loadConfig(
 
   const rawPath = (env.MCP_HTTP_PATH ?? "/mcp").trim();
   const httpPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
-  const httpHost = (env.MCP_HTTP_HOST ?? "127.0.0.1").trim();
-  const httpPort = parsePositiveInt(env.MCP_HTTP_PORT, 3080, "MCP_HTTP_PORT");
-  const publicUrl = env.MCP_PUBLIC_URL?.trim()
-    ? validateUrl(env.MCP_PUBLIC_URL, "MCP_PUBLIC_URL")
-    : undefined;
-  const corsOrigin = env.MCP_CORS_ORIGIN?.trim() || undefined;
 
-  // DNS-rebinding protection: explicit allowlist wins; otherwise derive a safe default.
-  let allowedHosts = parseCsvList(env.MCP_ALLOWED_HOSTS);
-  if (allowedHosts.length === 0) {
-    if (isLoopbackHost(httpHost)) {
-      allowedHosts = [`127.0.0.1:${httpPort}`, `localhost:${httpPort}`, `[::1]:${httpPort}`];
-    } else if (publicUrl) {
-      allowedHosts = [new URL(publicUrl).host];
-    }
-  }
-  const allowedOrigins = parseCsvList(env.MCP_ALLOWED_ORIGINS);
-  if (allowedOrigins.length === 0 && corsOrigin && corsOrigin !== "*") {
-    allowedOrigins.push(corsOrigin);
-  }
-
-  const config: ServerConfig = {
+  return {
     langfusePublicKey: primaryProfile.publicKey,
     langfuseSecretKey: primaryProfile.secretKey,
     langfuseBaseUrl: primaryProfile.baseUrl,
@@ -287,8 +330,8 @@ export function loadConfig(
     enabledTools,
     selfTrace: parseBoolean(env.MCP_SELF_TRACE, false),
     transport: rawTransport,
-    httpHost,
-    httpPort,
+    httpHost: (env.MCP_HTTP_HOST ?? "127.0.0.1").trim(),
+    httpPort: parsePositiveInt(env.MCP_HTTP_PORT, 3080, "MCP_HTTP_PORT"),
     httpPath,
     authToken: env.MCP_AUTH_TOKEN?.trim() || undefined,
     oauthIssuer: env.MCP_OAUTH_ISSUER?.trim()
@@ -302,13 +345,11 @@ export function loadConfig(
     auditWebhookUrl: env.MCP_AUDIT_WEBHOOK_URL?.trim()
       ? validateUrl(env.MCP_AUDIT_WEBHOOK_URL, "MCP_AUDIT_WEBHOOK_URL")
       : undefined,
-    hitlSecret: env.MCP_HITL_SECRET?.trim() || undefined,
-    publicUrl,
+    publicUrl: env.MCP_PUBLIC_URL?.trim()
+      ? validateUrl(env.MCP_PUBLIC_URL, "MCP_PUBLIC_URL")
+      : undefined,
     trustProxyJwt: parseBoolean(env.MCP_TRUST_PROXY_JWT, false),
-    corsOrigin,
-    allowedHosts,
-    allowedOrigins,
-    allowUnauthenticatedHttp: parseBoolean(env.MCP_ALLOW_UNAUTHENTICATED_HTTP, false),
+    corsOrigin: env.MCP_CORS_ORIGIN?.trim() || undefined,
     allowProductionWrites: parseBoolean(env.MCP_ALLOW_PRODUCTION_WRITES, false),
     redactSecrets: parseBoolean(env.MCP_REDACT_SECRETS, true),
     maxResponseChars: Math.max(
@@ -335,22 +376,93 @@ export function loadConfig(
         "MCP_CIRCUIT_BREAKER_COOLDOWN_MS"
       )
     ),
+    toolTimeoutMs: boundedInt(env.MCP_TOOL_TIMEOUT_MS, 60_000, "MCP_TOOL_TIMEOUT_MS", 1000, 900_000),
+    upstreamTimeoutMs: boundedInt(env.MCP_UPSTREAM_TIMEOUT_MS, 30_000, "MCP_UPSTREAM_TIMEOUT_MS", 500, 600_000),
+    maxUpstreamResponseBytes: boundedInt(
+      env.MCP_MAX_UPSTREAM_RESPONSE_BYTES,
+      8 * 1024 * 1024,
+      "MCP_MAX_UPSTREAM_RESPONSE_BYTES",
+      64 * 1024,
+      256 * 1024 * 1024
+    ),
+    maxPages: boundedInt(env.MCP_MAX_PAGES, 50, "MCP_MAX_PAGES", 1, 1000),
+    maxRows: boundedInt(env.MCP_MAX_ROWS, 5000, "MCP_MAX_ROWS", 1, 100_000),
+    httpMaxBodyBytes: boundedInt(
+      env.MCP_HTTP_MAX_BODY_BYTES,
+      1024 * 1024,
+      "MCP_HTTP_MAX_BODY_BYTES",
+      1024,
+      64 * 1024 * 1024
+    ),
+    httpHeadersTimeoutMs: boundedInt(env.MCP_HTTP_HEADERS_TIMEOUT_MS, 15_000, "MCP_HTTP_HEADERS_TIMEOUT_MS", 1000, 300_000),
+    httpRequestTimeoutMs: boundedInt(env.MCP_HTTP_REQUEST_TIMEOUT_MS, 60_000, "MCP_HTTP_REQUEST_TIMEOUT_MS", 1000, 900_000),
+    httpKeepAliveTimeoutMs: boundedInt(env.MCP_HTTP_KEEPALIVE_TIMEOUT_MS, 5_000, "MCP_HTTP_KEEPALIVE_TIMEOUT_MS", 1000, 300_000),
+    httpMaxInflight: boundedInt(env.MCP_HTTP_MAX_INFLIGHT, 64, "MCP_HTTP_MAX_INFLIGHT", 1, 10_000),
+    httpSessionMode: parseSessionMode(env.MCP_HTTP_SESSION_MODE),
+    httpMaxSessions: boundedInt(env.MCP_HTTP_MAX_SESSIONS, 100, "MCP_HTTP_MAX_SESSIONS", 1, 10_000),
+    httpSessionIdleMs: boundedInt(env.MCP_HTTP_SESSION_IDLE_MS, 15 * 60_000, "MCP_HTTP_SESSION_IDLE_MS", 10_000, 24 * 3_600_000),
+    allowedHosts: parseList(env.MCP_ALLOWED_HOSTS).map((h) => h.toLowerCase()),
+    allowedOrigins: parseList(env.MCP_ALLOWED_ORIGINS ?? env.MCP_CORS_ORIGIN),
+    allowUnauthenticated: parseBoolean(env.MCP_ALLOW_UNAUTHENTICATED, false),
+    trustProxy: parseBoolean(env.MCP_TRUST_PROXY, false),
+    approvalSecret: (env.MCP_APPROVAL_SECRET ?? env.MCP_HITL_SECRET)?.trim() || undefined,
+    auditHmacKey: env.MCP_AUDIT_HMAC_KEY?.trim() || undefined,
+    protectedLabels: Array.from(
+      new Set(
+        [
+          "production",
+          (env.LANGFUSE_DEFAULT_LABEL ?? "production").trim(),
+          ...parseList(env.MCP_PROTECTED_LABELS),
+        ]
+          .filter(Boolean)
+          .map((l) => l.toLowerCase())
+      )
+    ),
+    maxUpstreamConcurrency: boundedInt(env.MCP_MAX_UPSTREAM_CONCURRENCY, 32, "MCP_MAX_UPSTREAM_CONCURRENCY", 1, 1024),
+    markUntrusted: parseBoolean(env.MCP_MARK_UNTRUSTED, true),
+    requireWriteApproval: parseBoolean(env.MCP_REQUIRE_WRITE_APPROVAL, false),
+    shutdownTimeoutMs: boundedInt(env.MCP_SHUTDOWN_TIMEOUT_MS, 10_000, "MCP_SHUTDOWN_TIMEOUT_MS", 500, 120_000),
   };
+}
 
-  // Fail closed: never expose an unauthenticated MCP endpoint beyond loopback by accident.
-  if (
-    config.transport === "http" &&
-    !config.authToken &&
-    !config.oauthIssuer &&
-    !isLoopbackHost(config.httpHost) &&
-    !config.allowUnauthenticatedHttp
-  ) {
+function parseSessionMode(raw: string | undefined): "stateless" | "stateful" {
+  const v = (raw ?? "stateless").trim().toLowerCase();
+  if (v !== "stateless" && v !== "stateful") {
     throw new Error(
-      `Refusing to start Streamable HTTP on ${config.httpHost}:${config.httpPort} without authentication. ` +
-        "Set MCP_AUTH_TOKEN (e.g. openssl rand -hex 32) or MCP_OAUTH_ISSUER, bind to 127.0.0.1, " +
-        "or set MCP_ALLOW_UNAUTHENTICATED_HTTP=true only on a trusted private network."
+      `Invalid MCP_HTTP_SESSION_MODE "${v}": must be "stateless" or "stateful".`
     );
   }
+  return v;
+}
 
-  return config;
+/**
+ * Startup security policy. Returns an error message (refuse to start) or null.
+ * - HTTP mode requires auth (MCP_AUTH_TOKEN or MCP_OAUTH_ISSUER) unless
+ *   MCP_ALLOW_UNAUTHENTICATED=true (also on loopback: DNS rebinding / local
+ *   malware could otherwise drive write tools).
+ * - OAuth requires an audience (MCP_OAUTH_AUDIENCE or MCP_PUBLIC_URL).
+ * - JWKS verification and MCP_TRUST_PROXY_JWT are mutually exclusive.
+ * - MCP_REQUIRE_WRITE_APPROVAL requires a dedicated MCP_APPROVAL_SECRET.
+ */
+export function checkHttpExposure(config: ServerConfig): string | null {
+  if (config.requireWriteApproval && (config.approvalSecret?.length ?? 0) < 32) {
+    return "Refusing to start: MCP_REQUIRE_WRITE_APPROVAL=true needs MCP_APPROVAL_SECRET (>= 32 chars, distinct from MCP_AUTH_TOKEN) so approval tokens can be minted out-of-band.";
+  }
+  if (config.approvalSecret && config.authToken && config.approvalSecret === config.authToken) {
+    return "Refusing to start: MCP_APPROVAL_SECRET must differ from MCP_AUTH_TOKEN.";
+  }
+  if (config.transport !== "http") return null;
+  if (config.oauthIssuer && !config.oauthAudience && !config.publicUrl) {
+    return "Refusing to start: MCP_OAUTH_ISSUER is set but neither MCP_OAUTH_AUDIENCE nor MCP_PUBLIC_URL is, so token audience cannot be enforced.";
+  }
+  if (config.oauthJwksUri && config.trustProxyJwt) {
+    return "Refusing to start: MCP_OAUTH_JWKS_URI and MCP_TRUST_PROXY_JWT are mutually exclusive.";
+  }
+  if (config.authToken || config.oauthIssuer) return null;
+  if (config.allowUnauthenticated) return null;
+  return (
+    `Refusing to start: HTTP transport on ${config.httpHost} has no authentication. ` +
+    `Set MCP_AUTH_TOKEN (e.g. \`openssl rand -hex 32\`) or MCP_OAUTH_ISSUER, ` +
+    `or set MCP_ALLOW_UNAUTHENTICATED=true if an upstream proxy enforces auth.`
+  );
 }

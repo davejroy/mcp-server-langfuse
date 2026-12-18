@@ -4,29 +4,50 @@ All notable changes, improvements, and fixes to `mcp-server-langfuse` are docume
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
-## [2.2.0] - 2026-12-10
+## [Unreleased]
+
+## [2.3.0] - 2026-12-17
+
+### BREAKING CHANGES
+- **HTTP mode refuses to start without authentication** on any bind address (loopback included). Set `MCP_AUTH_TOKEN` or `MCP_OAUTH_ISSUER`, or `MCP_ALLOW_UNAUTHENTICATED=true` if a proxy enforces auth.
+- **OAuth mode requires an audience** (`MCP_OAUTH_AUDIENCE`, else `MCP_PUBLIC_URL` + `MCP_HTTP_PATH`). `nbf`/`iat`/`exp` are checked with 60 s skew; a JWK's `alg`/`kty` must match the token. JWKS failures fail closed; `MCP_OAUTH_JWKS_URI` together with `MCP_TRUST_PROXY_JWT` is refused.
+- **`request-write-approval` tool removed.** Approval tokens are now stateless `v1.<claims>.<HMAC-SHA-512>` tokens minted out-of-band with `node build/src/approve.js` and a dedicated `MCP_APPROVAL_SECRET` (falls back to `MCP_HITL_SECRET`; never derived from `MCP_AUTH_TOKEN`). `MCP_REQUIRE_WRITE_APPROVAL=true` without a >= 32-char secret refuses to start. 30 tools are registered (was 31).
+- **`/health` is minimal** (`status`, `server`, `version`, `transport`, `sessionMode`, `uptimeSeconds`). Upstream project names, base URLs and circuit details are no longer disclosed; `/ready` reports counts only.
+- **Stateless HTTP mode answers `GET`/`DELETE /mcp` with `405`** instead of holding an SSE stream open.
+- **`Content-Type` must be exactly `application/json`** (`415` otherwise); `Host` and `Origin` are validated (`403`).
+- **JSON-RPC batches are capped at 20 messages and each message costs a rate-limit token.**
+- **`X-Forwarded-For` is ignored** unless `MCP_TRUST_PROXY=true`.
+- **Tool inputs are length/size-capped** (IDs 512, names 512, labels 128, cursors 4096, comments 8192, free text 200 000, lists 50, JSON 256 000 chars / depth 16); `__proto__`/`constructor`/`prototype` keys are rejected.
+- **Langfuse-sourced read output is wrapped** in `<untrusted-langfuse-data>` delimiters (`MCP_MARK_UNTRUSTED=false` to disable).
+- **Default limits lowered:** HTTP body 1 MiB, upstream response 8 MiB.
+- **Dependencies:** `@modelcontextprotocol/sdk` 1.32.2, `zod` 4.6.7 (schema API changes), `langfuse` 3.39.2, TypeScript 7.0.2, `@types/node` 24. Node >= 22.20; the Docker image runs Node 24 (OpenSSL 3.5.x).
 
 ### Added
-- **Agentic Governance Tools (`src/governance.ts`, `src/server.ts`):** `detect-agent-anomalies`, `analyze-reasoning-efficiency`, `forecast-spend-burn-rate`, `scan-traces-for-policy-violations`, `trace-agent-handoffs`, `audit-evaluator-drift`, `request-write-approval` (HMAC-SHA-384 human-in-the-loop nonces), and `audit-cnsa2-posture`.
-- **SHA-384 Hash-Chained Audit Log:** every tool call appended to `MCP_AUDIT_LOG_PATH` (JSONL) with `prevHash -> entryHash` chaining, optional `MCP_AUDIT_WEBHOOK_URL` streaming.
-- **Native JWKS JWT verification (`src/auth.ts`):** RS256/384/512 and ES256/384/512 via `node:crypto`, keyed by `MCP_OAUTH_JWKS_URI`.
-- **Langfuse v4 read adapter (`src/v4-read.ts`):** `list-observations`, `list-scores`, `get-daily-metrics` and dataset experiment reads try v2/v4 endpoints first and fall back to v1 (`LANGFUSE_API_VERSION=auto|v4|v1`).
-- **Guided installer and smoke test (`scripts/install.sh`, `scripts/smoke-test.sh`):** interactive Docker setup with hidden key entry, internal CA trust, generated 256-bit `MCP_AUTH_TOKEN`, and five startup checks.
-- **Fail-closed Streamable HTTP startup:** the server refuses a non-loopback bind with no `MCP_AUTH_TOKEN` and no `MCP_OAUTH_ISSUER`. Override only with `MCP_ALLOW_UNAUTHENTICATED_HTTP=true`.
-- **DNS-rebinding protection:** Host/Origin allowlists (`MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS`) with safe defaults for loopback binds and `MCP_PUBLIC_URL`; mismatches return `403`.
-- **Dataset promotion fallback and OTel experiments (`src/experiments.ts`, `src/v4-read.ts`):** `promote-trace-to-dataset` uses the first observation with input when the root span has none; `run-dataset-experiment` records results on Langfuse v4 as OTLP spans with `langfuse.experiment.*` attributes, with the legacy path kept under `LANGFUSE_API_VERSION=v1`. Numeric tool arguments accept numbers sent as strings (`z.coerce.number()`).
-- `SECURITY.md`, `.github/dependabot.yml`, `docs/CNSA-2.0-HARDENING.md`.
-
-### Changed
-- **Dependencies:** `@modelcontextprotocol/sdk` 1.11.4 -> 1.32.2 and `zod` 3.24.2 -> 4.6.7. This clears ten published advisories (cross-client data leak, missing DNS-rebinding protection, ReDoS, unbounded request bodies, bearer audience confusion, redirect header leak, zod memory exhaustion). `npm audit --omit=dev` is now clean and enforced in CI.
-- **CI:** Node 22/24/26 matrix, `workflow_dispatch`, `docker/metadata-action` tags (fixes the invalid `1/merge` tag on pull requests), `packages: write` scoped to the Docker job.
-- **Docker base image:** `node:20-alpine` -> `node:26-alpine`.
-- **Package metadata:** published as `@davejroy/mcp-server-langfuse`; `repository`, `homepage` and `bugs` point at this repository. Original author credited in `contributors` and `LICENSE`.
-- README rewritten around the archived upstream, the built-in Langfuse MCP endpoint, the full 31-tool catalog and the security defaults. `.env.example` now documents every variable `src/config.ts` reads.
+- Crash guardrails: process-level `unhandledRejection`/`uncaughtException` handlers, every tool/prompt/resource handler wrapped (errors become redacted `isError` results; no more `[object Response]`), per-tool timeout (`MCP_TOOL_TIMEOUT_MS`) that aborts upstream fetches via `AbortSignal`, bounded upstream fetch (`MCP_UPSTREAM_TIMEOUT_MS`, `MCP_MAX_UPSTREAM_RESPONSE_BYTES`, `MCP_MAX_UPSTREAM_CONCURRENCY`), bounded pagination (`MCP_MAX_PAGES`, `MCP_MAX_ROWS`; stalls on repeated cursors / empty pages), result size cap applied to every tool, HTTP body cap and server timeouts, in-flight cap, stateful session cap with idle eviction (`MCP_HTTP_SESSION_MODE=stateful`), rate-limiter bucket pruning, circuit breaker that counts only 5xx/408/429/network/timeouts with a single HALF_OPEN probe, `SIGTERM` drain with hard deadline, `/ready` endpoint, `--max-old-space-size` in the image.
+- Security: DNS-rebinding `Host`/`Origin` checks (`MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS`), security headers (CSP, nosniff, frame-deny, no-store, HSTS on https public URLs), linear-time prompt template lint (ReDoS fix), URL-encoding of path parameters passed to the generated SDK, IPv4-mapped IPv6 / IMDSv6 SSRF denylist entries, configurable protected labels (`MCP_PROTECTED_LABELS`; `LANGFUSE_DEFAULT_LABEL` always protected), MCP tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), throttled `security_event` log lines for rejected auth and rate limiting.
+- Audit: optional `MCP_AUDIT_HMAC_KEY` (HMAC-SHA-512 MAC per entry, `verifyAuditChain(entries, { hmacKey })`), `X-Audit-Signature: sha512=<hex>` on webhook deliveries with a 5 s timeout, `actor` (hashed client key / JWT `sub`) bound into the entry hash, prompts/list, prompts/get and resource reads audited, asynchronous ordered writes flushed on shutdown, write failures counted and surfaced by `audit-cnsa2-posture`, which now computes every status (runtime OpenSSL, keyed chain, approval gate, webhook signing, sink health).
+- CI: SHA-pinned actions, least-privilege permissions, blocking `npm audit`, gitleaks, semgrep (SARIF), trivy fs/image, zizmor, CodeQL, CycloneDX SBOM, container smoke test, signed (cosign keyless) image with provenance/SBOM on tags; Dependabot for npm, actions and Docker.
+- Docker: multi-stage digest-pinned `node:24-alpine`, `npm ci --omit=dev --ignore-scripts`, npm/corepack removed, non-root, read-only-rootfs friendly, `HEALTHCHECK` on `/health`, OCI labels; compose adds `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, pids/memory limits and requires `MCP_AUTH_TOKEN`.
 
 ### Fixed
-- OWASP hardening pass: SSRF guard on `check-ai-gateway`, fail-closed JWT handling, timing-safe token compare, secret redaction, `MCP_ALLOW_PRODUCTION_WRITES` guardrail.
-- Single pinned `zod` and a Streamable HTTP smoke test that catches schema-library mismatches.
+- Malformed `Host` header no longer crashes the process (C1).
+- `metricsDaily`, `scoreGet` and chat prompt message types updated for langfuse 3.39.
+- Security advisories resolved by the dependency upgrade: GHSA-345p-7cg4-v4c7, GHSA-w48q-cv73-mx4w, GHSA-8r9q-7v3j-jr4g, GHSA-46jr-4wx8-v453, GHSA-rvq5-wwqv-78pq, GHSA-f897-62hf-6gxq, GHSA-6prh-2h8m-c8cw, GHSA-mrhx-c7xc-m3w5.
+
+### Upgrade notes
+- Existing Docker deployments that already set `MCP_AUTH_TOKEN` keep working unchanged (bind `0.0.0.0` with a token is allowed; any `Host` is accepted on a `0.0.0.0` bind unless `MCP_ALLOWED_HOSTS` is set).
+- If a reverse proxy sets `X-Forwarded-For`, set `MCP_TRUST_PROXY=true` to keep per-client rate limiting.
+- Health checks should keep using `/health`; use `/ready` for load-balancer readiness.
+
+### Changed (2.3.0, SHA-512 migration)
+- **Audit hash chain now uses SHA-512 (`src/governance.ts`):** New `GovernanceAuditLogger` entries are hashed with SHA-512 and record `"alg": "sha512"`. The argument digest field is renamed from `argsHashSha384` to `argsHash`. The house standard is SHA-512 wherever possible.
+- **HITL approval tokens now use HMAC-SHA-512** with a 512-bit derived key (see the BREAKING CHANGES above for the out-of-band minting flow).
+
+### Added
+- **`verifyAuditChain` / `verifyAuditLogFile`:** These verify mixed legacy SHA-384 and SHA-512 chains, and reject a SHA-512 to SHA-384 downgrade.
+
+### Migration
+- Existing SHA-384 audit logs keep verifying. On start-up the logger resumes from the log tail. If the tail is a legacy entry, it writes one `alg-transition` entry linked to the legacy SHA-384 tip, then continues in SHA-512. Entries with no `alg` field are treated as legacy SHA-384. Webhook/SIEM parsers should read `alg` and `argsHash`. See `docs/CNSA-2.0-HARDENING.md`.
 
 ## [2.1.0] - 2026-12-10
 
