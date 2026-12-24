@@ -413,6 +413,8 @@ export class GovernanceAuditLogger {
 
   /** Count of failed audit file writes (surfaced by audit-cnsa2-posture). */
   public writeFailures = 0;
+  /** Count of failed audit webhook deliveries. */
+  public webhookFailures = 0;
 
   constructor(
     private readonly logPath?: string,
@@ -520,8 +522,13 @@ export class GovernanceAuditLogger {
         { method: "POST", headers, body: payload },
         { timeoutMs: 5_000, maxResponseBytes: 64 * 1024 }
       )
-        .then((r) => r.body?.cancel())
-        .catch(() => {});
+        .then(async (r) => {
+          if (!r.ok) this.webhookFailures += 1;
+          await r.body?.cancel();
+        })
+        .catch(() => {
+          this.webhookFailures += 1;
+        });
     }
   }
 

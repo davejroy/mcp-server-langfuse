@@ -39,6 +39,19 @@ export class LangfuseHttpError extends Error {
   }
 }
 
+/**
+ * The request itself was at fault: a malformed identifier, or an item Langfuse
+ * refused inside a 2xx reply. `status` marks it as a client error, so it does
+ * not count towards the circuit breaker.
+ */
+export class LangfuseRejectedError extends Error {
+  readonly status = 422;
+  constructor(message: string) {
+    super(message);
+    this.name = "LangfuseRejectedError";
+  }
+}
+
 export function stripQuery(path: string): string {
   const idx = path.indexOf("?");
   return idx === -1 ? path : path.slice(0, idx);
@@ -66,7 +79,7 @@ export function apiUrl(profile: LangfuseProjectProfile, pathWithQuery: string): 
 function seg(value: string | number): string {
   const s = String(value);
   if (s === "" || s === "." || s === "..") {
-    throw new Error(`Invalid Langfuse identifier '${s}'.`);
+    throw new LangfuseRejectedError(`Invalid Langfuse identifier '${s}'.`);
   }
   return encodeURIComponent(s);
 }
@@ -167,7 +180,7 @@ export class LangfuseApi {
       throw error;
     }
     if (typeof res?.rejected === "number" && res.rejected > 0) {
-      throw new Error(`Langfuse rejected the score: ${JSON.stringify(res.errors ?? null).slice(0, 500)}`);
+      throw new LangfuseRejectedError(`Langfuse rejected the score: ${JSON.stringify(res.errors ?? null).slice(0, 500)}`);
     }
     return res;
   }
@@ -303,7 +316,7 @@ export class LangfuseApi {
       },
     });
     if (Array.isArray(res?.errors) && res.errors.length > 0) {
-      throw new Error(`Langfuse rejected the trace: ${JSON.stringify(res.errors).slice(0, 500)}`);
+      throw new LangfuseRejectedError(`Langfuse rejected the trace: ${JSON.stringify(res.errors).slice(0, 500)}`);
     }
     return id;
   }

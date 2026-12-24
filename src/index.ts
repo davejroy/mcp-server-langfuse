@@ -10,15 +10,19 @@
  *   protection, per-client rate limiting, `/health` (liveness) and `/ready`
  *   (readiness) probes. See src/http-server.ts.
  *
+ * Also: `--version`, and `verify-audit <file>` to check an audit log offline.
+ *
  * Crash guardrails: process-level uncaughtException / unhandledRejection
  * handlers, graceful SIGTERM/SIGINT drain with a hard deadline.
  */
 
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { GrantedAccess } from "./auth.js";
 import { checkHttpExposure, loadConfig, type ServerConfig } from "./config.js";
-import { GovernanceAuditLogger, HitlApprovalManager } from "./governance.js";
+import { GovernanceAuditLogger, HitlApprovalManager, verifyAuditLogFile } from "./governance.js";
 import { configureGuardrails, describeForLog, installProcessGuards } from "./guardrails.js";
 import { createHttpApp } from "./http-server.js";
+import { configureOutbound } from "./net.js";
 import { LangfuseProjectRegistry } from "./langfuse-client.js";
 import { redactSecrets } from "./security.js";
 import {
@@ -31,7 +35,7 @@ import { SelfTracer } from "./telemetry.js";
 type Stopper = () => Promise<void>;
 
 async function startStdio(
-  build: () => ReturnType<typeof createLangfuseMcpServer>,
+  build: (access?: GrantedAccess) => ReturnType<typeof createLangfuseMcpServer>,
   registry: LangfuseProjectRegistry,
   config: ServerConfig,
   onClientGone: () => void
@@ -51,7 +55,7 @@ async function startStdio(
 }
 
 async function startHttp(
-  build: () => ReturnType<typeof createLangfuseMcpServer>,
+  build: (access?: GrantedAccess) => ReturnType<typeof createLangfuseMcpServer>,
   registry: LangfuseProjectRegistry,
   config: ServerConfig
 ): Promise<Stopper> {
@@ -71,7 +75,25 @@ async function startHttp(
   return () => app.drain(Math.max(0, config.shutdownTimeoutMs - 1000));
 }
 
+/** `verify-audit <file>`: checks an audit log offline. Exit 0 valid, 1 broken, 2 usage. */
+function runVerifyAudit(path: string | undefined): never {
+  if (!path) {
+    console.error("usage: mcp-server-langfuse verify-audit <audit-log.jsonl>");
+    process.exit(2);
+  }
+  const hmacKey = process.env.MCP_AUDIT_HMAC_KEY?.trim() || undefined;
+  const result = verifyAuditLogFile(path, { hmacKey });
+  console.log(JSON.stringify(result, null, 2));
+  process.exit(result.valid ? 0 : 1);
+}
+
 async function main(): Promise<void> {
+  if (process.argv[2] === "verify-audit") runVerifyAudit(process.argv[3]);
+  if (process.argv[2] === "--version" || process.argv[2] === "-v") {
+    console.log(SERVER_VERSION);
+    return;
+  }
+
   const config = loadConfig();
   const exposureError = checkHttpExposure(config);
   if (exposureError) {
@@ -89,6 +111,8 @@ async function main(): Promise<void> {
     maxUpstreamResponseBytes: config.maxUpstreamResponseBytes,
     maxConcurrentUpstream: config.maxUpstreamConcurrency,
   });
+
+  configureOutbound(config.outboundAllowedHosts);
 
   const registry = new LangfuseProjectRegistry(config);
   const tracer = new SelfTracer({
@@ -108,7 +132,8 @@ async function main(): Promise<void> {
   // Dedicated approval key (never derived from MCP_AUTH_TOKEN). Without one,
   // a random per-process key is used and no out-of-band token can verify.
   const approvals = new HitlApprovalManager(config.approvalSecret);
-  const build = () => createLangfuseMcpServer(registry, config, tracer, auditLogger, approvals);
+  const build = (grantedAccess?: GrantedAccess) =>
+    createLangfuseMcpServer(registry, config, tracer, auditLogger, approvals, { grantedAccess });
 
   let stopTransport: Stopper = async () => {};
   let shuttingDown = false;

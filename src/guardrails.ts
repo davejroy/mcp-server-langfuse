@@ -14,6 +14,7 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { assertOutboundAllowed } from "./net.js";
 import { redactSecrets } from "./security.js";
 
 // ---------------------------------------------------------------------------
@@ -236,6 +237,10 @@ export interface BoundedFetchOptions {
  * AbortSignal, and a response-body byte cap. A declared Content-Length over
  * the cap is refused up front; otherwise the body stream errors as soon as
  * the cap is crossed, so a huge upstream payload is never buffered whole.
+ *
+ * The target must pass the outbound allowlist (net.ts), and redirects are
+ * returned rather than followed, so a 3xx cannot carry credentials to a host
+ * outside it.
  */
 export async function boundedFetch(
   input: string | URL | Request,
@@ -248,6 +253,8 @@ export async function boundedFetch(
   const url =
     typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 
+  assertOutboundAllowed(url);
+
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signals: AbortSignal[] = [timeoutSignal];
   const toolSignal = currentToolSignal();
@@ -259,7 +266,7 @@ export async function boundedFetch(
   let release: (() => void) | undefined;
   try {
     release = await acquireUpstream(signal);
-    res = await doFetch(input, { ...init, signal });
+    res = await doFetch(input, { ...init, redirect: "manual", signal });
   } catch (err) {
     release?.();
     if (timeoutSignal.aborted && !toolSignal?.aborted && !init.signal?.aborted) {

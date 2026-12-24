@@ -357,7 +357,7 @@ describe("H5: write approvals are minted out-of-band only", () => {
       const { tools } = await c.client.listTools();
       assert.equal(tools.some((t) => t.name === "request-write-approval"), false);
       assert.equal(JSON.stringify(tools).includes("request-write-approval"), false, "no stale references");
-      assert.equal(tools.length, 30);
+      assert.equal(tools.length, 34);
     } finally {
       await c.close();
     }
@@ -480,7 +480,7 @@ describe("H6 / M2: OAuth audience, time claims, fail-closed JWKS", () => {
   });
 
   it("accepts a correct token and rejects wrong audience, missing audience, future nbf and expiry", async () => {
-    const good = { iss: "https://idp.example", aud: "https://mcp.example.com/mcp", exp: now() + 300, sub: "u1" };
+    const good = { iss: "https://idp.example", aud: "https://mcp.example.com/mcp", exp: now() + 300, sub: "u1", scope: "mcp:write" };
     assert.equal((await verifyHttpAuth(fakeReq(sign(good)), cfg())).authorized, true);
     assert.equal((await verifyHttpAuth(fakeReq(sign({ ...good, aud: "https://other-app" })), cfg())).authorized, false);
     const { aud: _a, ...noAud } = good;

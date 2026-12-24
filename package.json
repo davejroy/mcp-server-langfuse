@@ -1,6 +1,6 @@
 {
   "name": "@davejroy/mcp-server-langfuse",
-  "version": "2.3.0",
+  "version": "3.0.0",
   "description": "Model Context Protocol (MCP) server for Langfuse prompt management, observability, evaluation, AI Gateway checks, and dataset automation across Claude, Claude Code, Codex, and ChatGPT.",
   "main": "build/src/index.js",
   "type": "module",
@@ -22,6 +22,7 @@
     "configs",
     "README.md",
     "CHANGELOG.md",
+    "MIGRATION.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
     "LICENSE"

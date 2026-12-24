@@ -31,6 +31,24 @@ export interface HttpAuthConfig {
    * Only safe behind a reverse proxy that overwrites the header.
    */
   trustProxy?: boolean;
+  /** Exact proxy IPs whose X-Forwarded-For is believed. Takes precedence over `trustProxy`. */
+  trustedProxies?: readonly string[];
+  /** JWT algorithms accepted (default: all supported). */
+  allowedAlgs?: readonly string[];
+  /** Refuse OAuth tokens without mcp:read or mcp:write (default true). */
+  requireScopes?: boolean;
+}
+
+export type GrantedAccess = "read" | "write";
+
+export interface HttpAuthResult {
+  authorized: boolean;
+  /** Stable key for rate limiting and session binding. */
+  clientKey: string;
+  /** Access granted to the caller; absent when not authorized. */
+  access?: GrantedAccess;
+  /** The token is valid but carries no usable scope (HTTP 403, not 401). */
+  insufficientScope?: boolean;
 }
 
 /** Allowed clock skew for JWT exp / nbf / iat checks (seconds). */
@@ -50,6 +68,8 @@ interface JwkEntry {
   kid?: string;
   kty: string;
   alg?: string;
+  use?: string;
+  crv?: string;
   [key: string]: unknown;
 }
 
@@ -58,18 +78,38 @@ const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
 /** Negative cache: after a JWKS fetch failure, fail fast for this long. */
 const JWKS_FAILURE_TTL_MS = 30 * 1000;
 const jwksFailures = new Map<string, number>();
+/** Minimum gap between early refreshes triggered by an unknown `kid`. */
+const JWKS_MIN_REFRESH_MS = 60 * 1000;
+
+/** Test hook: forget cached key sets. */
+export function clearJwksCache(): void {
+  jwksCache.clear();
+  jwksFailures.clear();
+}
 
 // SHA-384 exception to the SHA-512 house standard: RS384/ES384 are fixed by
 // RFC 7518 (JWA) and chosen by the token issuer, so the digest must match the
 // JWT "alg" header. SHA-512 variants (RS512/ES512) are accepted too.
-const JWT_ALG_TO_DIGEST: Record<string, string> = {
-  RS256: "SHA256",
-  RS384: "SHA384",
-  RS512: "SHA512",
-  ES256: "SHA256",
-  ES384: "SHA384",
-  ES512: "SHA512",
+const JWT_ALGS: Record<string, { digest: string; kty: "RSA" | "EC"; crv?: string }> = {
+  RS256: { digest: "SHA256", kty: "RSA" },
+  RS384: { digest: "SHA384", kty: "RSA" },
+  RS512: { digest: "SHA512", kty: "RSA" },
+  ES256: { digest: "SHA256", kty: "EC", crv: "P-256" },
+  ES384: { digest: "SHA384", kty: "EC", crv: "P-384" },
+  ES512: { digest: "SHA512", kty: "EC", crv: "P-521" },
 };
+
+/** True when `jwk` may verify a token signed with `alg` (no algorithm confusion). */
+export function jwkMatchesAlg(jwk: JwkEntry, alg: string): boolean {
+  const spec = Object.hasOwn(JWT_ALGS, alg) ? JWT_ALGS[alg] : undefined;
+  return (
+    spec !== undefined &&
+    jwk.kty === spec.kty &&
+    (spec.crv === undefined || jwk.crv === spec.crv) &&
+    (jwk.alg === undefined || jwk.alg === alg) &&
+    (jwk.use === undefined || jwk.use === "sig")
+  );
+}
 
 /**
  * Constant-time string comparison to prevent timing side-channel attacks on
@@ -91,7 +131,8 @@ export function timingSafeTokenEqual(provided: string, expected: string): boolea
  */
 export function verifyJwtSignatureWithJwk(
   token: string,
-  jwk: JwkEntry
+  jwk: JwkEntry,
+  allowedAlgs: readonly string[] = Object.keys(JWT_ALGS)
 ): { valid: boolean; header?: Record<string, unknown>; payload?: Record<string, unknown> } {
   const parts = token.split(".");
   if (parts.length !== 3) return { valid: false };
@@ -100,14 +141,8 @@ export function verifyJwtSignatureWithJwk(
     const header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")) as Record<string, unknown>;
     const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as Record<string, unknown>;
     const alg = typeof header.alg === "string" ? header.alg : "";
-    const digest = JWT_ALG_TO_DIGEST[alg];
-    if (!digest) return { valid: false };
-    // The key must belong to the algorithm family, and if the JWK pins an
-    // algorithm it must match the token header (no alg confusion).
-    if (jwk.alg !== undefined && jwk.alg !== alg) return { valid: false };
-    if ((alg.startsWith("RS") && jwk.kty !== "RSA") || (alg.startsWith("ES") && jwk.kty !== "EC")) {
-      return { valid: false };
-    }
+    if (!allowedAlgs.includes(alg) || !jwkMatchesAlg(jwk, alg)) return { valid: false };
+    const { digest } = JWT_ALGS[alg];
 
     const publicKey = crypto.createPublicKey({
       key: jwk as unknown as crypto.JsonWebKey,
@@ -131,13 +166,16 @@ export function verifyJwtSignatureWithJwk(
   }
 }
 
-async function fetchJwks(jwksUri: string): Promise<JwkEntry[]> {
+/** Key set for `jwksUri`, refreshed early (at most once a minute) if `kid` is not in it. */
+async function fetchJwks(jwksUri: string, kid?: string): Promise<JwkEntry[]> {
   if (isBlockedMetadataHost(jwksUri)) {
     throw new Error("JWKS URI cannot target metadata/link-local addresses.");
   }
   const cached = jwksCache.get(jwksUri);
-  if (cached && Date.now() - cached.fetchedAtMs < JWKS_CACHE_TTL_MS) {
-    return cached.keys;
+  if (cached) {
+    const age = Date.now() - cached.fetchedAtMs;
+    const known = kid === undefined || cached.keys.some((k) => k.kid === kid);
+    if (age < (known ? JWKS_CACHE_TTL_MS : JWKS_MIN_REFRESH_MS)) return cached.keys;
   }
   const failedAt = jwksFailures.get(jwksUri);
   if (failedAt !== undefined && Date.now() - failedAt < JWKS_FAILURE_TTL_MS) {
@@ -177,12 +215,15 @@ export function buildProtectedResourceMetadata(
   };
 }
 
-export function buildWwwAuthenticateHeader(config: HttpAuthConfig): string {
+export function buildWwwAuthenticateHeader(config: HttpAuthConfig, insufficientScope = false): string {
+  const parts = ['Bearer realm="mcp-server-langfuse"'];
+  // RFC 6750: tells an OAuth client to ask for more scope, not a new login.
+  if (insufficientScope) parts.push('error="insufficient_scope"', 'scope="mcp:read mcp:write"');
   if (config.oauthIssuer && config.publicUrl) {
     const metaUrl = `${config.publicUrl.replace(/\/+$/, "")}/.well-known/oauth-protected-resource`;
-    return `Bearer realm="mcp-server-langfuse", resource_metadata="${metaUrl}"`;
+    parts.push(`resource_metadata="${metaUrl}"`);
   }
-  return 'Bearer realm="mcp-server-langfuse"';
+  return parts.join(", ");
 }
 
 function validateJwtClaims(
@@ -206,95 +247,114 @@ function validateJwtClaims(
   return actualIssuer === expectedIssuer && expOk && nbfOk && iatOk && audOk;
 }
 
+/** Reads `scope` (space separated) and `scp` (array or string) claims. */
+export function extractScopes(claims: Record<string, unknown>): Set<string> {
+  const values = [claims.scope, claims.scp].flat();
+  return new Set(
+    values.flatMap((v) => (typeof v === "string" ? v.split(/\s+/).filter(Boolean) : []))
+  );
+}
+
+/** Maps scopes to access. `mcp:write` implies read. */
+export function accessFromScopes(scopes: Set<string>, requireScopes: boolean): GrantedAccess | null {
+  if (scopes.has("mcp:write")) return "write";
+  if (scopes.has("mcp:read")) return "read";
+  return requireScopes ? null : "write";
+}
+
+const normalizeIp = (ip: string): string => ip.trim().replace(/^::ffff:/i, "");
+
 /**
  * Client address for rate limiting and audit. X-Forwarded-For is honoured
- * only when explicitly trusted (MCP_TRUST_PROXY=true); otherwise a client
- * could rotate it to evade rate limits and grow the bucket map.
+ * only when explicitly trusted; otherwise a client could rotate it to evade
+ * rate limits and grow the bucket map.
+ *
+ * - `trustedProxies` (preferred): only when the TCP peer is a listed proxy,
+ *   and then the right-most hop that is not a listed proxy, so a client cannot
+ *   spoof its address by prepending.
+ * - `trustProxy`: the first hop. Safe only if the proxy overwrites the header.
  */
-export function clientIp(req: http.IncomingMessage, trustProxy: boolean): string {
-  if (trustProxy) {
-    const xff = req.headers["x-forwarded-for"];
-    const first = typeof xff === "string" ? xff.split(",")[0]?.trim() : undefined;
-    if (first) return first.slice(0, 64);
+export function clientIp(
+  req: http.IncomingMessage,
+  trustProxy: boolean,
+  trustedProxies: readonly string[] = []
+): string {
+  const peer = req.socket.remoteAddress ?? "unknown";
+  const xff = req.headers["x-forwarded-for"];
+  const hops = typeof xff === "string" ? xff.split(",").map(normalizeIp).filter(Boolean) : [];
+  if (trustedProxies.length > 0) {
+    const trusted = new Set(trustedProxies.map(normalizeIp));
+    if (!trusted.has(normalizeIp(peer))) return peer;
+    return (hops.reverse().find((h) => !trusted.has(h)) ?? peer).slice(0, 64);
   }
-  return req.socket.remoteAddress ?? "unknown";
+  if (trustProxy && hops[0]) return hops[0].slice(0, 64);
+  return peer;
+}
+
+function decodeSegment(segment: string): Record<string, unknown> | null {
+  try {
+    const v: unknown = JSON.parse(Buffer.from(segment, "base64url").toString("utf8"));
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Validates incoming Bearer credentials (async to support native JWKS signature
- * verification when `oauthJwksUri` is configured).
+ * Validates incoming Bearer credentials. Never throws, and fails closed: when
+ * JWKS verification is configured, an unverified token is never accepted
+ * through the unsigned trustProxyJwt path.
  */
 export async function verifyHttpAuth(
   req: http.IncomingMessage,
   config: HttpAuthConfig
-): Promise<{ authorized: boolean; clientKey: string }> {
-  const remoteIp = clientIp(req, config.trustProxy === true);
+): Promise<HttpAuthResult> {
+  const remoteIp = clientIp(req, config.trustProxy === true, config.trustedProxies);
+  const denied: HttpAuthResult = { authorized: false, clientKey: remoteIp };
 
   if (!config.authToken && !config.oauthIssuer) {
-    return { authorized: true, clientKey: remoteIp };
+    return { authorized: true, clientKey: remoteIp, access: "write" };
   }
 
-  const header = req.headers.authorization;
-  if (!header) return { authorized: false, clientKey: remoteIp };
-
-  const [scheme, token] = header.split(" ");
-  if (scheme?.toLowerCase() !== "bearer" || !token) {
-    return { authorized: false, clientKey: remoteIp };
-  }
+  const [scheme, token] = (req.headers.authorization ?? "").split(" ");
+  if (scheme?.toLowerCase() !== "bearer" || !token) return denied;
 
   if (config.authToken && timingSafeTokenEqual(token, config.authToken)) {
-    return { authorized: true, clientKey: `bearer:${remoteIp}` };
+    return { authorized: true, clientKey: `bearer:${remoteIp}`, access: "write" };
   }
-  if (token.length > 16_384) return { authorized: false, clientKey: remoteIp };
+  if (!config.oauthIssuer || token.length > 16_384) return denied;
 
-  // Native cryptographic JWKS verification (preferred over trustProxyJwt)
-  if (config.oauthIssuer && config.oauthJwksUri) {
+  const parts = token.split(".");
+  const header = parts.length === 3 ? decodeSegment(parts[0]) : null;
+  if (!header) return denied;
+  const allowedAlgs = config.allowedAlgs ?? Object.keys(JWT_ALGS);
+
+  /** Applies claim and scope checks to a payload whose signature is settled. */
+  const grant = (claims: Record<string, unknown>, prefix: string): HttpAuthResult => {
+    if (!validateJwtClaims(claims, config)) return denied;
+    const access = accessFromScopes(extractScopes(claims), config.requireScopes ?? true);
+    if (!access) return { ...denied, insufficientScope: true };
+    const sub = typeof claims.sub === "string" && claims.sub ? claims.sub : remoteIp;
+    return { authorized: true, clientKey: `${prefix}:${sub}`, access };
+  };
+
+  if (config.oauthJwksUri) {
     try {
-      const keys = await fetchJwks(config.oauthJwksUri);
-      const tokenParts = token.split(".");
-      const rawHeader =
-        tokenParts.length === 3
-          ? (JSON.parse(
-              Buffer.from(tokenParts[0], "base64url").toString("utf8")
-            ) as Record<string, unknown>)
-          : {};
-      const candidates =
-        typeof rawHeader.kid === "string"
-          ? keys.filter((k) => k.kid === rawHeader.kid)
-          : keys;
-
-      for (const jwk of candidates) {
-        const res = verifyJwtSignatureWithJwk(token, jwk);
-        if (res.valid && res.payload && validateJwtClaims(res.payload, config)) {
-          const sub =
-            typeof res.payload.sub === "string" ? res.payload.sub : remoteIp;
-          return { authorized: true, clientKey: `jwks:${sub}` };
-        }
+      const kid = typeof header.kid === "string" ? header.kid : undefined;
+      const keys = await fetchJwks(config.oauthJwksUri, kid);
+      for (const jwk of kid === undefined ? keys : keys.filter((k) => k.kid === kid)) {
+        const res = verifyJwtSignatureWithJwk(token, jwk, allowedAlgs);
+        if (res.valid && res.payload) return grant(res.payload, "jwks");
       }
     } catch {
-      return { authorized: false, clientKey: remoteIp };
+      // Key set unavailable: fail closed.
     }
-    // JWKS verification is configured and did not succeed: fail closed. Never
-    // fall through to the unsigned trustProxyJwt path.
-    return { authorized: false, clientKey: remoteIp };
+    return denied;
   }
 
-  if (config.oauthIssuer && config.trustProxyJwt) {
-    const parts = token.split(".");
-    if (parts.length === 3) {
-      try {
-        const claims = JSON.parse(
-          Buffer.from(parts[1], "base64url").toString("utf8")
-        ) as Record<string, unknown>;
-        if (validateJwtClaims(claims, config)) {
-          const sub = typeof claims.sub === "string" ? claims.sub : remoteIp;
-          return { authorized: true, clientKey: `oauth:${sub}` };
-        }
-      } catch {
-        return { authorized: false, clientKey: remoteIp };
-      }
-    }
+  if (config.trustProxyJwt && allowedAlgs.includes(String(header.alg))) {
+    const claims = decodeSegment(parts[1]);
+    if (claims) return grant(claims, "oauth");
   }
-
-  return { authorized: false, clientKey: remoteIp };
+  return denied;
 }

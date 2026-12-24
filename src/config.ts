@@ -132,6 +132,54 @@ export interface ServerConfig {
   requireWriteApproval: boolean;
   /** Graceful shutdown deadline before a forced exit (ms). */
   shutdownTimeoutMs: number;
+
+  // --- v3.0 ---------------------------------------------------------------
+  /** Tool groups to expose (MCP_TOOLSETS, default all). */
+  toolsets: Set<Toolset>;
+  /** Return structuredContent beside the text block in tool results. */
+  structuredOutput: boolean;
+  /** "auto": in-chat prompt or out-of-band token. "token": token only. */
+  approvalMode: "auto" | "token";
+  /** Hosts this server may call: its own config plus MCP_OUTBOUND_ALLOWED_HOSTS. */
+  outboundAllowedHosts: string[];
+  /** Proxy addresses whose X-Forwarded-For is trusted (exact IPs). */
+  trustedProxies: string[];
+  /** JWT algorithms accepted from the OAuth issuer. */
+  oauthAllowedAlgs: string[];
+  /** Require mcp:read or mcp:write in OAuth tokens (default true). */
+  oauthRequireScopes: boolean;
+}
+
+/** Tool groups that can be switched on with MCP_TOOLSETS. */
+export const TOOLSETS = [
+  "platform",
+  "prompts",
+  "skills",
+  "observability",
+  "evaluation",
+  "datasets",
+  "governance",
+] as const;
+export type Toolset = (typeof TOOLSETS)[number];
+
+/** JWT algorithms supported by the native JWKS verifier. */
+export const SUPPORTED_JWT_ALGS = ["RS256", "RS384", "RS512", "ES256", "ES384", "ES512"] as const;
+
+/** Parses a comma-separated subset of `known`; empty or "all" means everything. */
+function parseSubset<T extends string>(
+  raw: string | undefined,
+  known: readonly T[],
+  name: string
+): T[] {
+  const list = parseList(raw);
+  if (list.length === 0 || list.some((v) => v.toLowerCase() === "all")) return [...known];
+  return list.map((v) => {
+    const match = known.find((k) => k.toLowerCase() === v.toLowerCase());
+    if (!match) {
+      throw new Error(`Invalid ${name} entry "${v}": expected any of ${known.join(", ")} or "all".`);
+    }
+    return match;
+  });
 }
 
 /** True when `host` is a loopback bind address or name. */
@@ -307,6 +355,18 @@ export function loadConfig(
   const rawPath = (env.MCP_HTTP_PATH ?? "/mcp").trim();
   const httpPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
 
+  const rawApprovalMode = (env.MCP_APPROVAL_MODE ?? "auto").trim().toLowerCase();
+  if (rawApprovalMode !== "auto" && rawApprovalMode !== "token") {
+    throw new Error(`Invalid MCP_APPROVAL_MODE "${rawApprovalMode}": must be "auto" or "token".`);
+  }
+  const outboundAllowedHosts = [
+    ...Object.values(projects).map((p) => p.baseUrl),
+    aiGatewayPublicUrl,
+    env.MCP_OAUTH_JWKS_URI?.trim(),
+    env.MCP_AUDIT_WEBHOOK_URL?.trim(),
+    ...parseList(env.MCP_OUTBOUND_ALLOWED_HOSTS),
+  ].filter((h): h is string => !!h);
+
   return {
     langfusePublicKey: primaryProfile.publicKey,
     langfuseSecretKey: primaryProfile.secretKey,
@@ -422,6 +482,13 @@ export function loadConfig(
     markUntrusted: parseBoolean(env.MCP_MARK_UNTRUSTED, true),
     requireWriteApproval: parseBoolean(env.MCP_REQUIRE_WRITE_APPROVAL, false),
     shutdownTimeoutMs: boundedInt(env.MCP_SHUTDOWN_TIMEOUT_MS, 10_000, "MCP_SHUTDOWN_TIMEOUT_MS", 500, 120_000),
+    toolsets: new Set(parseSubset(env.MCP_TOOLSETS, TOOLSETS, "MCP_TOOLSETS")),
+    structuredOutput: parseBoolean(env.MCP_STRUCTURED_OUTPUT, true),
+    approvalMode: rawApprovalMode,
+    outboundAllowedHosts,
+    trustedProxies: parseList(env.MCP_TRUSTED_PROXIES),
+    oauthAllowedAlgs: parseSubset(env.MCP_OAUTH_ALLOWED_ALGS, SUPPORTED_JWT_ALGS, "MCP_OAUTH_ALLOWED_ALGS"),
+    oauthRequireScopes: parseBoolean(env.MCP_OAUTH_REQUIRE_SCOPES, true),
   };
 }
 
@@ -441,12 +508,16 @@ function parseSessionMode(raw: string | undefined): "stateless" | "stateful" {
  *   MCP_ALLOW_UNAUTHENTICATED=true (also on loopback: DNS rebinding / local
  *   malware could otherwise drive write tools).
  * - OAuth requires an audience (MCP_OAUTH_AUDIENCE or MCP_PUBLIC_URL).
+ * - OAuth requires a signature check (JWKS, or a verifying proxy).
  * - JWKS verification and MCP_TRUST_PROXY_JWT are mutually exclusive.
  * - MCP_REQUIRE_WRITE_APPROVAL requires a dedicated MCP_APPROVAL_SECRET.
  */
 export function checkHttpExposure(config: ServerConfig): string | null {
   if (config.requireWriteApproval && (config.approvalSecret?.length ?? 0) < 32) {
     return "Refusing to start: MCP_REQUIRE_WRITE_APPROVAL=true needs MCP_APPROVAL_SECRET (>= 32 chars, distinct from MCP_AUTH_TOKEN) so approval tokens can be minted out-of-band.";
+  }
+  if (config.approvalSecret && config.approvalSecret.length < 32) {
+    return "Refusing to start: MCP_APPROVAL_SECRET must be at least 32 characters.";
   }
   if (config.approvalSecret && config.authToken && config.approvalSecret === config.authToken) {
     return "Refusing to start: MCP_APPROVAL_SECRET must differ from MCP_AUTH_TOKEN.";
@@ -457,6 +528,9 @@ export function checkHttpExposure(config: ServerConfig): string | null {
   }
   if (config.oauthJwksUri && config.trustProxyJwt) {
     return "Refusing to start: MCP_OAUTH_JWKS_URI and MCP_TRUST_PROXY_JWT are mutually exclusive.";
+  }
+  if (config.oauthIssuer && !config.oauthJwksUri && !config.trustProxyJwt) {
+    return "Refusing to start: MCP_OAUTH_ISSUER needs MCP_OAUTH_JWKS_URI so token signatures are verified (or MCP_TRUST_PROXY_JWT=true behind a proxy that verifies them).";
   }
   if (config.authToken || config.oauthIssuer) return null;
   if (config.allowUnauthenticated) return null;

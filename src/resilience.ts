@@ -135,6 +135,7 @@ export function isUpstreamFailure(error: unknown): boolean {
     if (error.name === "ToolTimeoutError") return false; // caller-side budget
     if (error.name === "UnsafeInputError") return false;
     if (error.name === "ResponseTooLargeError") return false; // query too broad
+    if (error.name === "OutboundBlockedError") return false; // local policy
   }
   return true; // network errors, timeouts, unknown failures
 }

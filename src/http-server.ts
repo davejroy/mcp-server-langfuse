@@ -11,7 +11,8 @@
  * Sessions: "stateless" (default) builds a fresh McpServer + transport per
  * request, so no state is shared between clients. "stateful" keeps
  * Mcp-Session-Id sessions in a bounded, idle-evicting SessionManager, each
- * bound to the principal that created it.
+ * bound to the principal and access level that created it. In-chat approval
+ * prompts need a stateful session; stateless callers use approval tokens.
  */
 
 import { createHash, randomUUID } from "node:crypto";
@@ -23,6 +24,7 @@ import {
   buildProtectedResourceMetadata,
   buildWwwAuthenticateHeader,
   verifyHttpAuth,
+  type GrantedAccess,
   type HttpAuthConfig,
 } from "./auth.js";
 import { isLoopbackHost, type ServerConfig } from "./config.js";
@@ -62,8 +64,8 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
 export interface HttpAppDeps {
   config: ServerConfig;
   registry: Pick<LangfuseProjectRegistry, "listProfiles" | "anyCircuitOpen">;
-  /** Builds a fresh, fully-registered McpServer. */
-  createMcpServer: () => McpServer;
+  /** Builds a fresh McpServer exposing only what `access` permits. */
+  createMcpServer: (access: GrantedAccess) => McpServer;
   serverName: string;
   serverVersion: string;
   log?: (message: string) => void;
@@ -222,6 +224,9 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
     httpPath: config.httpPath,
     trustProxyJwt: config.trustProxyJwt,
     trustProxy: config.trustProxy,
+    trustedProxies: config.trustedProxies,
+    allowedAlgs: config.oauthAllowedAlgs,
+    requireScopes: config.oauthRequireScopes,
   };
   const hsts = config.publicUrl?.startsWith("https://")
     ? { "Strict-Transport-Security": "max-age=31536000; includeSubDomains" }
@@ -266,8 +271,12 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
   async function handleMcp(
     req: http.IncomingMessage,
     res: http.ServerResponse,
-    clientKey: string
+    clientKey: string,
+    access: GrantedAccess
   ): Promise<void> {
+    // A session belongs to a caller at one access level. A read token that
+    // presents a write session gets 404 and has to initialize its own.
+    const sessionOwner = `${access}|${clientKey}`;
     // Expose a hashed principal to tool handlers (audit actor). The SDK
     // forwards `req.auth` as `extra.authInfo`; the real token is never put here.
     (req as http.IncomingMessage & { auth?: unknown }).auth = {
@@ -289,7 +298,7 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
         return;
       }
       const body = await readAndCharge(req, clientKey);
-      const mcpServer = deps.createMcpServer();
+      const mcpServer = deps.createMcpServer(access);
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         maxRequestBodySize: config.httpMaxBodyBytes,
@@ -309,7 +318,7 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
         sendJson(res, 400, rpcError(400, -32600, "Invalid session id."));
         return;
       }
-      const entry = sessions.get(sessionId, clientKey);
+      const entry = sessions.get(sessionId, sessionOwner);
       if (entry === undefined || entry === "forbidden") {
         sendJson(res, 404, rpcError(404, -32001, "Session not found."));
         return;
@@ -337,13 +346,13 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
     }
     let reserved = true;
     try {
-      const mcpServer = deps.createMcpServer();
+      const mcpServer = deps.createMcpServer(access);
       const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         maxRequestBodySize: config.httpMaxBodyBytes,
         onsessioninitialized: (id) => {
           reserved = false;
-          sessions.add(id, clientKey, {
+          sessions.add(id, sessionOwner, {
             transport,
             server: mcpServer,
             close: async () => {
@@ -460,9 +469,13 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
         sendJson(res, 429, { error: "Too Many Requests" }, { "Retry-After": String(d.retryAfterSeconds) });
         return;
       }
-      sendJson(res, 401, { error: "Unauthorized" }, {
-        "WWW-Authenticate": buildWwwAuthenticateHeader(authConfig),
-      });
+      const forbidden = auth.insufficientScope === true;
+      sendJson(
+        res,
+        forbidden ? 403 : 401,
+        { error: forbidden ? "Forbidden: token needs the mcp:read or mcp:write scope" : "Unauthorized" },
+        { "WWW-Authenticate": buildWwwAuthenticateHeader(authConfig, forbidden) }
+      );
       return;
     }
 
@@ -502,7 +515,7 @@ export function createHttpApp(deps: HttpAppDeps): HttpApp {
       res.on("finish", release);
     }
 
-    await handleMcp(req, res, auth.clientKey);
+    await handleMcp(req, res, auth.clientKey, auth.access ?? "read");
   }
 
   const server = http.createServer((req, res) => {

@@ -137,29 +137,43 @@ export function resolveTimeRange(
  * Formats a successful MCP tool result with secret redaction and response size
  * bounding to mitigate OWASP LLM02 (Sensitive Info Disclosure) and LLM10 (DoS).
  */
-const outputDefaults = { redact: true, maxChars: 64_000 };
+const outputDefaults = { redact: true, maxChars: 64_000, structured: true };
 
-/** Applies MCP_REDACT_SECRETS / MCP_MAX_RESPONSE_CHARS to every okResult. */
-export function configureOutput(opts: { redact: boolean; maxChars: number }): void {
+/** Applies MCP_REDACT_SECRETS, MCP_MAX_RESPONSE_CHARS and MCP_STRUCTURED_OUTPUT. */
+export function configureOutput(opts: {
+  redact: boolean;
+  maxChars: number;
+  structured?: boolean;
+}): void {
   outputDefaults.redact = opts.redact;
   outputDefaults.maxChars = opts.maxChars;
+  outputDefaults.structured = opts.structured ?? true;
 }
 
 export function okResult(
   payload: unknown,
   options: { redact?: boolean; maxChars?: number } = {}
 ): CallToolResult {
-  return {
-    content: [
-      {
-        type: "text",
-        text: serializeSafePayload(payload, {
-          redact: options.redact ?? outputDefaults.redact,
-          maxChars: options.maxChars ?? outputDefaults.maxChars,
-        }),
-      },
-    ],
-  };
+  const redact = options.redact ?? outputDefaults.redact;
+  const maxChars = options.maxChars ?? outputDefaults.maxChars;
+  const text = serializeSafePayload(payload, { redact, maxChars });
+  const result: CallToolResult = { content: [{ type: "text", text }] };
+  // Object payloads that fit the cap are also returned as structuredContent,
+  // taken from the same redacted text so the two can never differ.
+  if (
+    outputDefaults.structured &&
+    payload !== null &&
+    typeof payload === "object" &&
+    !Array.isArray(payload) &&
+    text.length <= maxChars
+  ) {
+    try {
+      result.structuredContent = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      // The text block alone is still a complete answer.
+    }
+  }
+  return result;
 }
 
 /**
