@@ -50,7 +50,8 @@ function makeCtx(api: Record<string, (...args: unknown[]) => Promise<unknown>> =
   return {
     name: "default",
     profile: { publicKey: "pk-test", secretKey: "sk-test", baseUrl: "https://langfuse.test/" },
-    client: { api } as unknown as ProjectContext["client"],
+    api: api as unknown as ProjectContext["api"],
+    prompts: {} as ProjectContext["prompts"],
     breaker: new CircuitBreaker(5, 1000),
   };
 }

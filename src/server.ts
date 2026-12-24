@@ -14,7 +14,7 @@ import {
   type ListPromptsResult,
   type ToolAnnotations,
 } from "@modelcontextprotocol/sdk/types.js";
-import { ChatPromptClient, TextPromptClient } from "langfuse";
+import type { ChatPromptClient, TextPromptClient } from "@langfuse/client";
 import { z, type ZodRawShape } from "zod";
 import {
   buildExperimentOtlpPayload,
@@ -24,7 +24,7 @@ import {
   type ExperimentItemResult,
 } from "./experiments.js";
 import type { ServerConfig } from "./config.js";
-import { describeError, type LangfuseProjectRegistry } from "./langfuse-client.js";
+import { compileChat, describeError, promptBodyText, type LangfuseProjectRegistry } from "./langfuse-client.js";
 import type { SelfTracer } from "./telemetry.js";
 import {
   assertSafeJsonValue,
@@ -355,7 +355,7 @@ export function createLangfuseMcpServer(
     const ctx = registry.get(overrides?.project);
     const label = overrides?.label ?? config.defaultPromptLabel;
     const res = await ctx.breaker.execute(() =>
-      ctx.client.api.promptsList({
+      ctx.api.promptsList({
         limit: 50,
         page,
         label: label || undefined,
@@ -370,15 +370,12 @@ export function createLangfuseMcpServer(
       async (meta) => {
         try {
           const prompt = await ctx.breaker.execute(() =>
-            ctx.client.getPrompt(meta.name, undefined, {
+            ctx.prompts.get(meta.name, {
               label: label || undefined,
               cacheTtlSeconds: config.promptCacheTtlSeconds,
             })
           );
-          const serialized =
-            typeof prompt.prompt === "string"
-              ? prompt.prompt
-              : JSON.stringify(prompt.prompt);
+          const serialized = promptBodyText(prompt);
           const variables = extractVariables(serialized);
           return {
             name: meta.name,
@@ -429,29 +426,23 @@ export function createLangfuseMcpServer(
     const ctx = registry.get(overrides?.project);
 
     const prompt = (await ctx.breaker.execute(() =>
-      ctx.client.getPrompt(promptName, overrides?.version, {
-        label:
-          overrides?.version !== undefined
-            ? undefined
-            : overrides?.label ?? config.defaultPromptLabel,
+      ctx.prompts.get(promptName, {
+        version: overrides?.version,
+        label: overrides?.label ?? config.defaultPromptLabel,
         cacheTtlSeconds: config.promptCacheTtlSeconds,
       })
     )) as ChatPromptClient | TextPromptClient;
 
-    const rawSerialized =
-      typeof prompt.prompt === "string"
-        ? prompt.prompt
-        : JSON.stringify(prompt.prompt);
+    const rawSerialized = promptBodyText(prompt);
     const lint = lintPromptTemplate(rawSerialized);
 
     let messages: GetPromptResult["messages"];
     if (prompt.type === "chat") {
-      const compiled = (prompt as ChatPromptClient).compile(args);
-      messages = compiled.map((msg) => ({
-        role: ["ai", "assistant"].includes(msg.role) ? "assistant" : "user",
+      messages = compileChat(prompt as ChatPromptClient, args).map((m) => ({
+        role: ["ai", "assistant"].includes(m.role) ? "assistant" : "user",
         content: {
           type: "text" as const,
-          text: msg.role === "system" ? `[system]\n${msg.content}` : msg.content,
+          text: m.role === "system" ? `[system]\n${m.content}` : m.content,
         },
       }));
     } else {
@@ -509,7 +500,7 @@ export function createLangfuseMcpServer(
     (uri, extra) => guarded("resource langfuse://health", async () => {
       const ctx = registry.get();
       const health = await ctx.breaker.execute(() =>
-        ctx.client.api.healthHealth()
+        ctx.api.healthHealth()
       );
       return {
         contents: [
@@ -593,7 +584,7 @@ export function createLangfuseMcpServer(
       const ctx = registry.get();
       const name = String(variables.name).slice(0, INPUT_LIMITS.name);
       const dataset = await ctx.breaker.execute(() =>
-        ctx.client.api.datasetsGet(encodeURIComponent(name))
+        ctx.api.datasetsGet(name)
       );
       return {
         contents: [
@@ -737,7 +728,7 @@ export function createLangfuseMcpServer(
           }
           const lint = lintPromptTemplate(args.textPrompt);
           const created = await ctx.breaker.execute(() =>
-            ctx.client.api.promptsCreate({
+            ctx.api.promptsCreate({
               type: "text",
               name: args.name,
               prompt: args.textPrompt!,
@@ -747,6 +738,7 @@ export function createLangfuseMcpServer(
               commitMessage: args.commitMessage,
             })
           );
+          ctx.prompts.invalidate(args.name);
           return okResult({ prompt: created, lint });
         }
 
@@ -758,7 +750,7 @@ export function createLangfuseMcpServer(
         }
         const lint = lintPromptTemplate(JSON.stringify(args.chatPrompt));
         const created = await ctx.breaker.execute(() =>
-          ctx.client.api.promptsCreate({
+          ctx.api.promptsCreate({
             type: "chat",
             name: args.name,
             prompt: args.chatPrompt!.map((m) => ({
@@ -772,6 +764,7 @@ export function createLangfuseMcpServer(
             commitMessage: args.commitMessage,
           })
         );
+        ctx.prompts.invalidate(args.name);
         return okResult({ prompt: created, lint });
       } catch (error) {
         return errorResult(`Failed to create prompt '${args.name}'`, error);
@@ -808,10 +801,11 @@ export function createLangfuseMcpServer(
         }
         const ctx = registry.get(args.project);
         const updated = await ctx.breaker.execute(() =>
-          ctx.client.api.promptVersionUpdate(encodeURIComponent(args.name), args.version, {
+          ctx.api.promptVersionUpdate(args.name, args.version, {
             newLabels: args.newLabels,
           })
         );
+        ctx.prompts.invalidate(args.name);
         return okResult({
           message: `Updated labels on '${args.name}' v${args.version}.`,
           prompt: updated,
@@ -847,7 +841,7 @@ export function createLangfuseMcpServer(
       try {
         const ctx = registry.get(args.project);
         const res = await ctx.breaker.execute(() =>
-          ctx.client.api.promptsList({
+          ctx.api.promptsList({
             limit: 50,
             page: args.page,
             label: args.label ?? config.defaultPromptLabel,
@@ -886,11 +880,9 @@ export function createLangfuseMcpServer(
       try {
         const ctx = registry.get(args.project);
         const skill = (await ctx.breaker.execute(() =>
-          ctx.client.getPrompt(args.name, args.version, {
-            label:
-              args.version !== undefined
-                ? undefined
-                : args.label ?? config.defaultPromptLabel,
+          ctx.prompts.get(args.name, {
+            version: args.version,
+            label: args.label ?? config.defaultPromptLabel,
             cacheTtlSeconds: config.promptCacheTtlSeconds,
           })
         )) as ChatPromptClient | TextPromptClient;
@@ -951,7 +943,7 @@ export function createLangfuseMcpServer(
             maxRows: args.limit,
             cursor: args.cursor,
             fallback: async () => {
-              const legacy = await ctx.client.api.traceList({
+              const legacy = await ctx.api.traceList({
                 fromTimestamp: range.fromTimestamp,
                 toTimestamp: range.toTimestamp,
                 name: args.name,
@@ -1075,7 +1067,7 @@ export function createLangfuseMcpServer(
             maxRows: args.limit,
             cursor: args.cursor,
             fallback: async () => {
-              const v1 = await ctx.client.api.observationsGetMany({
+              const v1 = await ctx.api.observationsGetMany({
                 fromStartTime: range.fromTimestamp,
                 toStartTime: range.toTimestamp,
                 traceId: args.traceId,
@@ -1137,7 +1129,7 @@ export function createLangfuseMcpServer(
             maxRows: args.maxScanRows,
             pageSize: 1000,
             fallback: async () => {
-              const legacy = await ctx.client.api.sessionsList({
+              const legacy = await ctx.api.sessionsList({
                 fromTimestamp: range.fromTimestamp,
                 toTimestamp: range.toTimestamp,
                 limit: args.limit,
@@ -1243,7 +1235,7 @@ export function createLangfuseMcpServer(
           ctx,
           `/api/public/v2/metrics?query=${encodeURIComponent(v2Query)}`,
           () =>
-            registry.legacyGet<Record<string, unknown>>(ctx, "/api/public/metrics/daily", {
+            ctx.api.metricsDaily({
               fromTimestamp: range.fromTimestamp,
               toTimestamp: range.toTimestamp,
               traceName: args.traceName,
@@ -1289,7 +1281,7 @@ export function createLangfuseMcpServer(
       try {
         const ctx = registry.get(args.project);
         const res = await ctx.breaker.execute(() =>
-          ctx.client.api.scoreCreate({
+          ctx.api.scoreCreate({
             id: args.id,
             traceId: args.traceId,
             observationId: args.observationId,
@@ -1339,7 +1331,7 @@ export function createLangfuseMcpServer(
             maxRows: args.limit,
             cursor: args.cursor,
             fallback: async () => {
-              const legacy = await ctx.client.api.scoreV2Get({
+              const legacy = await ctx.api.scoreV2Get({
                 fromTimestamp: range.fromTimestamp,
                 toTimestamp: range.toTimestamp,
                 name: args.name,
@@ -1380,7 +1372,7 @@ export function createLangfuseMcpServer(
       try {
         const ctx = registry.get(args.project);
         const res = await ctx.breaker.execute(() =>
-          ctx.client.api.scoreConfigsGet({
+          ctx.api.scoreConfigsGet({
             limit: args.limit,
             page: args.page,
           })
@@ -1409,7 +1401,7 @@ export function createLangfuseMcpServer(
       try {
         const ctx = registry.get(args.project);
         const res = await ctx.breaker.execute(() =>
-          ctx.client.api.datasetsList({
+          ctx.api.datasetsList({
             limit: args.limit,
             page: args.page,
           })
@@ -1445,9 +1437,9 @@ export function createLangfuseMcpServer(
           limit: args.limit,
           cursor: args.cursor,
           fallback: () =>
-            ctx.client.api.datasetsGetRuns({
+            ctx.api.datasetsGetRuns({
               // The generated SDK client interpolates path params unencoded.
-              datasetName: encodeURIComponent(args.datasetName),
+              datasetName: args.datasetName,
               limit: args.limit,
               page: args.page,
             }),
@@ -1493,7 +1485,7 @@ export function createLangfuseMcpServer(
         const traceId = typeof trace.id === "string" ? trace.id : args.traceId;
         const built = datasetItemFromTrace(trace);
         const item = await ctx.breaker.execute(() =>
-          ctx.client.api.datasetItemsCreate({
+          ctx.api.datasetItemsCreate({
             datasetName: args.datasetName,
             input: built.input,
             expectedOutput: args.expectedOutput ?? built.expectedOutput,
@@ -1562,14 +1554,14 @@ export function createLangfuseMcpServer(
         const ctx = registry.get(args.project);
         const [itemsRes, prompt] = await Promise.all([
           ctx.breaker.execute(() =>
-            ctx.client.api.datasetItemsList({
+            ctx.api.datasetItemsList({
               datasetName: args.datasetName,
               limit: args.maxItems,
               page: 1,
             })
           ),
           ctx.breaker.execute(() =>
-            ctx.client.getPrompt(args.promptName, undefined, {
+            ctx.prompts.get(args.promptName, {
               label: args.promptLabel ?? config.defaultPromptLabel,
               cacheTtlSeconds: config.promptCacheTtlSeconds,
             })
@@ -1592,7 +1584,7 @@ export function createLangfuseMcpServer(
 
             const messages =
               prompt.type === "chat"
-                ? (prompt as ChatPromptClient).compile(vars)
+                ? compileChat(prompt as ChatPromptClient, vars)
                 : [{ role: "user", content: (prompt as TextPromptClient).compile(vars) }];
 
             const gwRes = await boundedFetch(
@@ -1659,22 +1651,21 @@ export function createLangfuseMcpServer(
         // Legacy path (Langfuse v3): trace via ingestion API + POST /dataset-run-items.
         const legacyLink = async () => {
           for (const r of okItems) {
-            const trace = ctx.client.trace({
+            const traceId = await ctx.breaker.execute(() => ctx.api.createTrace({
               name: `experiment:${args.runName}`,
               input: r.input,
               output: r.output,
               metadata: { datasetName: args.datasetName, datasetItemId: r.datasetItemId, ...promptMeta },
-            });
-            await ctx.client.flushAsync();
+            }));
             await ctx.breaker.execute(() =>
-              ctx.client.api.datasetRunItemsCreate({
+              ctx.api.datasetRunItemsCreate({
                 runName: args.runName,
                 datasetItemId: r.datasetItemId,
-                traceId: trace.id,
+                traceId,
                 metadata: promptMeta,
               })
             );
-            traceIdByItem.set(r.datasetItemId, trace.id);
+            traceIdByItem.set(r.datasetItemId, traceId);
           }
           return { mode: "v1-dataset-run-items", runName: args.runName };
         };
@@ -1845,15 +1836,15 @@ export function createLangfuseMcpServer(
 
         const [health, projects, promptsRes, rootRows, errorRows, scoreConfigsRes] =
           await Promise.all([
-            ctx.client.api
+            ctx.api
               .healthHealth()
               .catch(async (e) => ({ status: "ERROR", error: await describeError(e) })),
-            soft("projects", () => ctx.client.api.projectsGet(), { data: [] } as Awaited<
-              ReturnType<typeof ctx.client.api.projectsGet>
+            soft("projects", () => ctx.api.projectsGet(), { data: [] } as Awaited<
+              ReturnType<typeof ctx.api.projectsGet>
             >),
-            soft("prompts", () => ctx.client.api.promptsList({ limit: 50, page: 1 }), {
+            soft("prompts", () => ctx.api.promptsList({ limit: 50, page: 1 }), {
               data: [],
-            } as unknown as Awaited<ReturnType<typeof ctx.client.api.promptsList>>),
+            } as unknown as Awaited<ReturnType<typeof ctx.api.promptsList>>),
             soft(
               "traces (root observations)",
               () =>
@@ -1864,7 +1855,7 @@ export function createLangfuseMcpServer(
                   {
                     maxRows: 25,
                     fallback: async () => {
-                      const legacy = await ctx.client.api.traceList({
+                      const legacy = await ctx.api.traceList({
                         fromTimestamp: range.fromTimestamp,
                         toTimestamp: range.toTimestamp,
                         limit: 25,
@@ -1888,7 +1879,7 @@ export function createLangfuseMcpServer(
                   {
                     maxRows: 100,
                     fallback: async () => {
-                      const legacy = await ctx.client.api.observationsGetMany({
+                      const legacy = await ctx.api.observationsGetMany({
                         fromStartTime: range.fromTimestamp,
                         toStartTime: range.toTimestamp,
                         limit: 100,
@@ -1906,9 +1897,9 @@ export function createLangfuseMcpServer(
                 ReturnType<typeof fetchObservationRows>
               >
             ),
-            soft("score configs", () => ctx.client.api.scoreConfigsGet({ limit: 50, page: 1 }), {
+            soft("score configs", () => ctx.api.scoreConfigsGet({ limit: 50, page: 1 }), {
               data: [],
-            } as unknown as Awaited<ReturnType<typeof ctx.client.api.scoreConfigsGet>>),
+            } as unknown as Awaited<ReturnType<typeof ctx.api.scoreConfigsGet>>),
           ]);
 
         // On v4 the sampled rows are root observations; on v3 they are legacy traces.
@@ -2061,7 +2052,7 @@ export function createLangfuseMcpServer(
           {
             maxRows: args.limit,
             fallback: async () => {
-              const legacy = await ctx.client.api.observationsGetMany({
+              const legacy = await ctx.api.observationsGetMany({
                 fromStartTime: range.fromTimestamp,
                 toStartTime: range.toTimestamp,
                 traceId: args.traceId,
@@ -2106,7 +2097,7 @@ export function createLangfuseMcpServer(
             maxRows: 500,
             pageSize: 500,
             fallback: async () => {
-              const legacy = await ctx.client.api.observationsGetMany({
+              const legacy = await ctx.api.observationsGetMany({
                 fromStartTime: range.fromTimestamp,
                 toStartTime: range.toTimestamp,
                 traceId: args.traceId,
@@ -2144,17 +2135,11 @@ export function createLangfuseMcpServer(
       try {
         const ctx = registry.get(args.project);
         const [fromPrompt, toPrompt] = await Promise.all([
-          ctx.breaker.execute(() => ctx.client.getPrompt(args.name, args.fromVersion)),
-          ctx.breaker.execute(() => ctx.client.getPrompt(args.name, args.toVersion)),
+          ctx.breaker.execute(() => ctx.prompts.get(args.name, { version: args.fromVersion })),
+          ctx.breaker.execute(() => ctx.prompts.get(args.name, { version: args.toVersion })),
         ]);
-        const fromStr =
-          typeof fromPrompt.prompt === "string"
-            ? fromPrompt.prompt
-            : JSON.stringify(fromPrompt.prompt, null, 2);
-        const toStr =
-          typeof toPrompt.prompt === "string"
-            ? toPrompt.prompt
-            : JSON.stringify(toPrompt.prompt, null, 2);
+        const fromStr = promptBodyText(fromPrompt, true);
+        const toStr = promptBodyText(toPrompt, true);
         return okResult({
           project: ctx.name,
           name: args.name,
@@ -2187,16 +2172,12 @@ export function createLangfuseMcpServer(
             buildDailyMetricsQuery({ range, byModel: false, rowLimit: 1000 })
           )}`,
           () =>
-            registry.legacyGet<{ data?: Array<{ totalCost?: number }> }>(
-              ctx,
-              "/api/public/metrics/daily",
-              {
-                fromTimestamp: range.fromTimestamp,
-                toTimestamp: range.toTimestamp,
-                limit: args.lookbackDays,
-                page: 1,
-              }
-            )
+            ctx.api.metricsDaily({
+              fromTimestamp: range.fromTimestamp,
+              toTimestamp: range.toTimestamp,
+              limit: args.lookbackDays,
+              page: 1,
+            })
         );
         const costs =
           daily.apiVersion === "v1-fallback"
@@ -2254,7 +2235,7 @@ export function createLangfuseMcpServer(
             maxRows: Math.max(args.limit * 25, 200),
             pageSize: 200,
             fallback: async () => {
-              const legacy = await ctx.client.api.traceList({
+              const legacy = await ctx.api.traceList({
                 fromTimestamp: range.fromTimestamp,
                 toTimestamp: range.toTimestamp,
                 limit: args.limit,
@@ -2389,7 +2370,7 @@ export function createLangfuseMcpServer(
             {
               maxRows: 1000,
               fallback: async () => {
-                const legacy = await ctx.client.api.scoreV2Get({
+                const legacy = await ctx.api.scoreV2Get({
                   fromTimestamp: range.fromTimestamp,
                   toTimestamp: range.toTimestamp,
                   name: args.scoreName,

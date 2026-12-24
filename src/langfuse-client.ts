@@ -1,12 +1,23 @@
 /**
- * Multi-project Langfuse client registry and v4/v2-v3 REST API adapter with
- * automatic fallback to legacy SDK v1 endpoints for self-hosted Langfuse v3.
+ * Multi-project Langfuse registry: circuit breaking, the prompt cache, and v4
+ * read endpoints with automatic fallback to the legacy v1 endpoints on
+ * self-hosted Langfuse v3. HTTP lives in langfuse-api.ts.
  */
 
-import { Langfuse } from "langfuse";
+import { ChatPromptClient, TextPromptClient } from "@langfuse/client";
 import type { LangfuseProjectProfile, ServerConfig } from "./config.js";
+import {
+  apiUrl,
+  basicAuth,
+  LangfuseApi,
+  LangfuseHttpError,
+  safeText,
+  stripQuery,
+} from "./langfuse-api.js";
 import { boundedFetch } from "./guardrails.js";
 import { CircuitBreaker } from "./resilience.js";
+
+export { LangfuseHttpError } from "./langfuse-api.js";
 
 /** Which read API generation served a response. */
 export type ReadApiVersion = "v2" | "v3" | "experiments" | "v1-fallback";
@@ -14,35 +25,9 @@ export type ReadApiVersion = "v2" | "v3" | "experiments" | "v1-fallback";
 /** HTTP statuses that mean "this endpoint does not exist on this server". */
 const FALLBACK_STATUSES = new Set([404, 405, 501]);
 
-/** Error raised for a non-2xx Langfuse REST response, keeping status and body. */
-export class LangfuseHttpError extends Error {
-  constructor(
-    public readonly path: string,
-    public readonly status: number,
-    public readonly body: string
-  ) {
-    super(`Langfuse API ${stripQuery(path)} failed (HTTP ${status}): ${body.slice(0, 500)}`);
-    this.name = "LangfuseHttpError";
-  }
-}
-
-function stripQuery(path: string): string {
-  const idx = path.indexOf("?");
-  return idx === -1 ? path : path.slice(0, idx);
-}
-
-async function safeText(res: Response): Promise<string> {
-  try {
-    return await res.text();
-  } catch {
-    return "";
-  }
-}
-
 /**
- * Turns anything thrown by fetch or the Langfuse SDK into a readable message.
- * The Langfuse JS SDK v3 throws the raw fetch `Response` on non-2xx replies,
- * which stringifies to `[object Response]`; this reads its status and body.
+ * Turns anything thrown by a Langfuse call into a readable message, including
+ * a raw fetch `Response` (which would stringify to `[object Response]`).
  */
 export async function describeError(error: unknown): Promise<string> {
   if (isResponseLike(error)) {
@@ -66,26 +51,92 @@ export function isResponseLike(
   );
 }
 
+export type PromptClient = ChatPromptClient | TextPromptClient;
+
+export interface PromptQuery {
+  version?: number;
+  /** Ignored when `version` is set. */
+  label?: string;
+  /** 0 bypasses the cache. */
+  cacheTtlSeconds?: number;
+}
+
 /**
- * Routes the Langfuse SDK's public-API HTTP client through {@link boundedFetch}
- * so every SDK call gets the upstream timeout, tool-call cancellation, and the
- * response-size cap. The SDK keeps `customFetch` as an instance field.
+ * Per-project prompt cache with a TTL and a hard entry cap (oldest evicted
+ * first). Writes through this server invalidate the prompt they touch, so a
+ * promoted label is visible at once.
  */
-export function hardenSdkClient(client: Langfuse): void {
-  const bounded = ((input: string | URL | Request, init?: RequestInit) =>
-    boundedFetch(input, init)) as typeof fetch;
-  const api = client.api as unknown as { customFetch?: typeof fetch };
-  if (api && typeof api === "object") {
-    api.customFetch = bounded;
+export class PromptStore {
+  static readonly MAX_ENTRIES = 500;
+  private readonly cache = new Map<
+    string,
+    { name: string; prompt: PromptClient; expiresAtMs: number }
+  >();
+  /** Bumped by invalidate(), so a read already in flight cannot re-cache old data. */
+  private generation = 0;
+
+  constructor(private readonly api: Pick<LangfuseApi, "promptsGet">) {}
+
+  get size(): number {
+    return this.cache.size;
   }
-  // The SDK core (getPrompt, ingestion flush) calls `this.fetch(url, opts)`.
-  (client as unknown as { fetch: typeof fetch }).fetch = bounded;
+
+  async get(name: string, query: PromptQuery = {}): Promise<PromptClient> {
+    const label = query.version !== undefined ? undefined : query.label || undefined;
+    const ttlMs = (query.cacheTtlSeconds ?? 60) * 1000;
+    const key = JSON.stringify([name, query.version ?? null, label ?? null]);
+    const hit = this.cache.get(key);
+    if (hit && ttlMs > 0 && hit.expiresAtMs > Date.now()) return hit.prompt;
+
+    const generation = this.generation;
+    const data = await this.api.promptsGet(name, { version: query.version, label });
+    const prompt = data.type === "chat" ? new ChatPromptClient(data) : new TextPromptClient(data);
+    if (ttlMs > 0 && generation === this.generation) {
+      this.cache.delete(key);
+      if (this.cache.size >= PromptStore.MAX_ENTRIES) {
+        const oldest = this.cache.keys().next().value;
+        if (oldest !== undefined) this.cache.delete(oldest);
+      }
+      this.cache.set(key, { name, prompt, expiresAtMs: Date.now() + ttlMs });
+    }
+    return prompt;
+  }
+
+  invalidate(name: string): void {
+    this.generation += 1;
+    for (const [key, entry] of this.cache) {
+      if (entry.name === name) this.cache.delete(key);
+    }
+  }
+}
+
+/** Text form of a prompt body for linting, variable extraction and diffs. */
+export function promptBodyText(prompt: { prompt: unknown }, pretty = false): string {
+  return typeof prompt.prompt === "string"
+    ? prompt.prompt
+    : JSON.stringify(prompt.prompt, null, pretty ? 2 : undefined);
+}
+
+/**
+ * Compiles a chat prompt to role/content messages. Placeholders that were not
+ * filled have no role and are dropped; non-string content is serialized.
+ */
+export function compileChat(
+  prompt: ChatPromptClient,
+  variables: Record<string, string>
+): Array<{ role: string; content: string }> {
+  return (prompt.compile(variables) as Array<{ role?: unknown; content?: unknown }>).flatMap((m) =>
+    typeof m.role === "string" && m.content !== undefined
+      ? [{ role: m.role, content: typeof m.content === "string" ? m.content : JSON.stringify(m.content) }]
+      : []
+  );
 }
 
 export interface ProjectContext {
   name: string;
   profile: LangfuseProjectProfile;
-  client: Langfuse;
+  api: LangfuseApi;
+  prompts: PromptStore;
   breaker: CircuitBreaker;
 }
 
@@ -106,18 +157,12 @@ export class LangfuseProjectRegistry {
     this.maxPages = config.maxPages ?? 50;
     this.maxRows = config.maxRows ?? 5000;
     for (const [name, profile] of Object.entries(config.projects)) {
-      const client = new Langfuse({
-        publicKey: profile.publicKey,
-        secretKey: profile.secretKey,
-        baseUrl: profile.baseUrl,
-        // Bounds prompt fetches made by the SDK core (getPrompt).
-        requestTimeout: config.upstreamTimeoutMs ?? 30_000,
-      });
-      hardenSdkClient(client);
+      const api = new LangfuseApi(profile);
       this.projects.set(name, {
         name,
         profile,
-        client,
+        api,
+        prompts: new PromptStore(api),
         breaker: new CircuitBreaker(
           config.circuitBreakerThreshold,
           config.circuitBreakerCooldownMs
@@ -191,21 +236,11 @@ export class LangfuseProjectRegistry {
         return { apiVersion: "v1-fallback", data: await fallbackFn() };
       }
 
-      const authHeader = `Basic ${Buffer.from(
-        `${ctx.profile.publicKey}:${ctx.profile.secretKey}`
-      ).toString("base64")}`;
-
       let res: Response;
       try {
-        res = await boundedFetch(
-          `${ctx.profile.baseUrl.replace(/\/+$/, "")}${pathWithQuery}`,
-          {
-            headers: {
-              Authorization: authHeader,
-              Accept: "application/json",
-            },
-          }
-        );
+        res = await boundedFetch(apiUrl(ctx.profile, pathWithQuery), {
+          headers: { Authorization: basicAuth(ctx.profile), Accept: "application/json" },
+        });
       } catch (err) {
         if (this.config.apiVersion === "auto") {
           return this.runFallback(pathWithQuery, err, fallbackFn);
@@ -226,41 +261,6 @@ export class LangfuseProjectRegistry {
       }
       return { apiVersion: primaryLabel, data: (await res.json()) as T };
     });
-  }
-
-  /**
-   * Plain authenticated GET against a legacy (Langfuse v3) public endpoint
-   * that the SDK no longer wraps (e.g. `/api/public/metrics/daily`). Used only
-   * inside fallbacks, which already run within the project circuit breaker.
-   */
-  async legacyGet<T>(
-    ctx: ProjectContext,
-    path: string,
-    query: Record<string, string | number | string[] | undefined>
-  ): Promise<T> {
-    const q = new URLSearchParams();
-    for (const [k, v] of Object.entries(query)) {
-      if (v === undefined) continue;
-      if (Array.isArray(v)) v.forEach((item) => q.append(k, item));
-      else q.set(k, String(v));
-    }
-    const qs = q.toString();
-    const pathWithQuery = `${path}${qs ? `?${qs}` : ""}`;
-    const res = await boundedFetch(
-      `${ctx.profile.baseUrl.replace(/\/+$/, "")}${pathWithQuery}`,
-      {
-        headers: {
-          Authorization: `Basic ${Buffer.from(
-            `${ctx.profile.publicKey}:${ctx.profile.secretKey}`
-          ).toString("base64")}`,
-          Accept: "application/json",
-        },
-      }
-    );
-    if (!res.ok) {
-      throw new LangfuseHttpError(pathWithQuery, res.status, await safeText(res));
-    }
-    return (await res.json()) as T;
   }
 
   /**
@@ -286,16 +286,5 @@ export class LangfuseProjectRegistry {
         `Langfuse read failed on both API generations. v4 ${stripQuery(pathWithQuery)}: ${await describeError(primaryError)} | v1 fallback: ${await describeError(fallbackError)}`
       );
     }
-  }
-
-  /**
-   * Flushes and shuts down all Langfuse SDK clients cleanly.
-   */
-  async shutdownAll(): Promise<void> {
-    await Promise.all(
-      Array.from(this.projects.values()).map((ctx) =>
-        ctx.client.shutdownAsync()
-      )
-    );
   }
 }

@@ -98,7 +98,6 @@ async function startApp(overrides: Partial<ServerConfig>, upstream = "http://127
     registry,
     close: async () => {
       await app.drain(500);
-      await registry.shutdownAll();
     },
   };
 }

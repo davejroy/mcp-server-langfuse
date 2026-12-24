@@ -155,7 +155,6 @@ async function startHttp(
     port,
     close: async () => {
       await app.drain(500);
-      await registry.shutdownAll();
     },
   };
 }
@@ -181,7 +180,6 @@ async function inMemoryClient(
     close: async () => {
       await client.close();
       await server.close();
-      await registry.shutdownAll();
     },
   };
 }
