@@ -8,6 +8,7 @@ import { isBlockedMetadataHost } from "../security.js";
 import { errorResult, okResult, resolveTimeRange } from "../utils.js";
 import { FIELDS, fetchObservationRows, fetchScores, scoredTraceId, type ObservationRow } from "../v4-read.js";
 import { type ToolContext } from "./context.js";
+import { trimSlashes } from "../url.js";
 
 export function registerPlatformTools(t: ToolContext): void {
   const { registry, config, registerTool } = t;
@@ -32,7 +33,7 @@ export function registerPlatformTools(t: ToolContext): void {
     "Verify the operator-configured self-hosted Langfuse AI Gateway endpoint (LANGFUSE_AI_GATEWAY_PUBLIC_URL), check TLS/public-host hygiene, and list available models.",
     {},
     async () => {
-      const targetUrl = config.aiGatewayPublicUrl?.replace(/\/+$/, "");
+      const targetUrl = config.aiGatewayPublicUrl && trimSlashes(config.aiGatewayPublicUrl);
       if (!targetUrl) {
         return errorResult(
           "AI Gateway URL not configured",
@@ -102,8 +103,8 @@ export function registerPlatformTools(t: ToolContext): void {
     "read",
     "Audit the deployed Langfuse instance against Langfuse manual best practices: checks API health, error observations, prompt label hygiene, AI Gateway readiness, and evaluation score coverage.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      lookbackHours: z.coerce.number().int().min(1).max(168).default(24),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      lookbackHours: z.coerce.number().int().min(1).max(168).default(24).describe("How many hours back to look (1-168)."),
     },
     async (args) => {
       try {
@@ -128,9 +129,7 @@ export function registerPlatformTools(t: ToolContext): void {
             ctx.api
               .healthHealth()
               .catch(async (e) => ({ status: "ERROR", error: await describeError(e) })),
-            soft("projects", () => ctx.api.projectsGet(), { data: [] } as Awaited<
-              ReturnType<typeof ctx.api.projectsGet>
-            >),
+            soft("projects", () => ctx.api.projectsGet(), { data: [] }),
             soft("prompts", () => ctx.api.promptsList({ limit: 50, page: 1 }), {
               data: [],
             } as unknown as Awaited<ReturnType<typeof ctx.api.promptsList>>),
@@ -154,9 +153,7 @@ export function registerPlatformTools(t: ToolContext): void {
                     },
                   }
                 ),
-              { apiVersion: "v2", data: [] as ObservationRow[] } as Awaited<
-                ReturnType<typeof fetchObservationRows>
-              >
+              { apiVersion: "v2", data: [] as ObservationRow[] }
             ),
             soft(
               "error observations",
@@ -182,9 +179,7 @@ export function registerPlatformTools(t: ToolContext): void {
                     },
                   }
                 ),
-              { apiVersion: "v2", data: [] as ObservationRow[] } as Awaited<
-                ReturnType<typeof fetchObservationRows>
-              >
+              { apiVersion: "v2", data: [] as ObservationRow[] }
             ),
             soft("score configs", () => ctx.api.scoreConfigsGet({ limit: 50, page: 1 }), {
               data: [],
@@ -217,7 +212,7 @@ export function registerPlatformTools(t: ToolContext): void {
                   fallback: async () => ({ data: [] }),
                 }
               ),
-            { apiVersion: "v3", data: [] } as Awaited<ReturnType<typeof fetchScores>>
+            { apiVersion: "v3", data: [] }
           );
           const scoredIds = new Set(scored.data.map(scoredTraceId));
           tracesWithoutScores = sampledTraceIds.filter((id) => !scoredIds.has(id)).length;

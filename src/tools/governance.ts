@@ -35,10 +35,10 @@ export function registerGovernanceTools(t: ToolContext): void {
     "read",
     "Inspect observations for a trace or time window to detect runaway tool-call loops, step-over-step context blowups, and high error ratios.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      traceId: z.string().max(INPUT_LIMITS.id).optional(),
-      lookbackHours: z.coerce.number().int().min(1).max(168).default(24),
-      limit: z.coerce.number().int().min(1).max(100).default(100),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      traceId: z.string().max(INPUT_LIMITS.id).optional().describe("Inspect only this trace. Omit to inspect the whole time window."),
+      lookbackHours: z.coerce.number().int().min(1).max(168).default(24).describe("How many hours back to look (1-168)."),
+      limit: z.coerce.number().int().min(1).max(100).default(100).describe("Maximum number of observations to inspect."),
     },
     async (args) => {
       try {
@@ -80,9 +80,9 @@ export function registerGovernanceTools(t: ToolContext): void {
     "read",
     "Forensics on reasoning/thinking tokens vs. final output tokens across GENERATION observations to optimize latency and cost.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      traceId: z.string().max(INPUT_LIMITS.id).optional(),
-      lookbackHours: z.coerce.number().int().min(1).max(168).default(24),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      traceId: z.string().max(INPUT_LIMITS.id).optional().describe("Analyze only this trace. Omit to analyze the whole time window."),
+      lookbackHours: z.coerce.number().int().min(1).max(168).default(24).describe("How many hours back to look (1-168)."),
     },
     async (args) => {
       try {
@@ -125,9 +125,9 @@ export function registerGovernanceTools(t: ToolContext): void {
     "read",
     "Project 30-day LLM spend burn rate from recent daily metrics and flag anomalous daily cost spikes.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      lookbackDays: z.coerce.number().int().min(1).max(30).default(7),
-      monthlyBudgetUsd: z.coerce.number().positive().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      lookbackDays: z.coerce.number().int().min(1).max(30).default(7).describe("How many days back to look (1-30)."),
+      monthlyBudgetUsd: z.coerce.number().positive().optional().describe("Monthly budget in USD. The result says whether the forecast exceeds it."),
     },
     async (args) => {
       try {
@@ -187,9 +187,9 @@ export function registerGovernanceTools(t: ToolContext): void {
     "read",
     "Scan recent traces for unredacted PII/secrets (SSN, credit card, private keys, API keys, emails) and report affected trace IDs.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      lookbackHours: z.coerce.number().int().min(1).max(168).default(24),
-      limit: z.coerce.number().int().min(1).max(50).default(20),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      lookbackHours: z.coerce.number().int().min(1).max(168).default(24).describe("How many hours back to look (1-168)."),
+      limit: z.coerce.number().int().min(1).max(50).default(20).describe("Maximum number of recent traces to scan."),
     },
     async (args) => {
       try {
@@ -281,10 +281,10 @@ export function registerGovernanceTools(t: ToolContext): void {
     "read",
     "Correlate multi-agent traces across a shared sessionId into a chronological handoff timeline with per-step cost and latency.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      sessionId: z.string().max(INPUT_LIMITS.id).min(1),
-      fromTimestamp: timestamp().optional(),
-      toTimestamp: timestamp().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      sessionId: z.string().max(INPUT_LIMITS.id).min(1).describe("Langfuse session ID."),
+      fromTimestamp: timestamp().optional().describe("Start of the lookup window (ISO 8601). Defaults to 30 days ago."),
+      toTimestamp: timestamp().optional().describe("End of the time window (ISO 8601). Defaults to now."),
     },
     async (args) => {
       try {
@@ -342,9 +342,9 @@ export function registerGovernanceTools(t: ToolContext): void {
     "read",
     "Compare human ANNOTATION scores against automated EVAL (LLM-as-a-Judge) scores over a bounded window to detect judge drift or bias.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      scoreName: z.string().max(INPUT_LIMITS.name).optional(),
-      lookbackDays: z.coerce.number().int().min(1).max(30).default(14),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      scoreName: z.string().max(INPUT_LIMITS.name).optional().describe("Compare only scores with this name. Omit to compare every score name."),
+      lookbackDays: z.coerce.number().int().min(1).max(30).default(14).describe("How many days back to look (1-30)."),
     },
     async (args) => {
       try {
@@ -366,7 +366,7 @@ export function registerGovernanceTools(t: ToolContext): void {
                   limit: 100,
                   page: 1,
                 });
-                return { data: legacy.data as unknown as Array<Record<string, unknown>> };
+                return { data: legacy.data };
               },
             }
           );

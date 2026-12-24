@@ -27,3 +27,17 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+
+  - package-ecosystem: npm
+    directory: /tools/lint
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: docker-compose
+    directory: /test/live
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7

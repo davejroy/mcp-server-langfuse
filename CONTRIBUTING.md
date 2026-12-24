@@ -29,6 +29,15 @@ npm run typecheck
 npm test
 ```
 
+The CI gates can be run locally too:
+
+```bash
+npm run test:coverage                         # minimum coverage
+npm ci --prefix tools/lint && npm run lint    # SonarQube's rules
+bash scripts/live-langfuse.sh v4              # every tool on a throwaway Langfuse (Docker); also v3
+node scripts/live-check.mjs                   # read tools on your own Langfuse, changes nothing
+```
+
 Test interactively with the MCP Inspector before opening a PR:
 
 ```bash

@@ -385,7 +385,7 @@ function readLastLine(filePath: string): string | null {
       const buf = Buffer.alloc(len);
       fs.readSync(fd, buf, 0, len, pos);
       tail = buf.toString("utf8") + tail;
-      const trimmed = tail.replace(/\s+$/, "");
+      const trimmed = tail.trimEnd();
       const nl = trimmed.lastIndexOf("\n");
       if (nl >= 0) return trimmed.slice(nl + 1);
       if (pos === 0) return trimmed || null;
@@ -737,8 +737,7 @@ const REASONING_KEY = /(?:^|[_.])(?:reasoning|thinking|thoughts?)(?:_tokens?)?(?
 export function reasoningTokens(details: Record<string, unknown>): number {
   let max = 0;
   for (const [key, value] of Object.entries(details)) {
-    const n = Number(value);
-    if (REASONING_KEY.test(key) && Number.isFinite(n) && n > max) max = n;
+    if (typeof value === "number" && Number.isFinite(value) && value > max && REASONING_KEY.test(key)) max = value;
   }
   return max;
 }

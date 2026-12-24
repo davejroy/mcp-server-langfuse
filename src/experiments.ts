@@ -11,6 +11,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { boundedFetch } from "./guardrails.js";
 import type { ProjectContext } from "./langfuse-client.js";
+import { trimSlashes } from "./url.js";
 
 export interface ExperimentItemResult {
   datasetItemId: string;
@@ -173,7 +174,7 @@ export function buildExperimentOtlpPayload(
 
 /** Sends an OTLP JSON payload to the Langfuse OTel endpoint. Throws on non-2xx with status and body. */
 export async function postOtlpTraces(ctx: ProjectContext, payload: Record<string, unknown>): Promise<number> {
-  const base = ctx.profile.baseUrl.replace(/\/+$/, "");
+  const base = trimSlashes(ctx.profile.baseUrl);
   const res = await boundedFetch(`${base}/api/public/otel/v1/traces`, {
     method: "POST",
     headers: {
@@ -191,7 +192,7 @@ export async function postOtlpTraces(ctx: ProjectContext, payload: Record<string
 
 /** Resolves a dataset's ID by name via the v2 datasets API (needed for `langfuse.experiment.dataset.id`). */
 export async function resolveDatasetId(ctx: ProjectContext, datasetName: string): Promise<string> {
-  const base = ctx.profile.baseUrl.replace(/\/+$/, "");
+  const base = trimSlashes(ctx.profile.baseUrl);
   const res = await boundedFetch(`${base}/api/public/v2/datasets/${encodeURIComponent(datasetName)}`, {
     headers: {
       Authorization: `Basic ${Buffer.from(`${ctx.profile.publicKey}:${ctx.profile.secretKey}`).toString("base64")}`,

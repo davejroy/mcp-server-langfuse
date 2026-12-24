@@ -223,6 +223,25 @@ describe("v4 rows", () => {
   });
 });
 
+describe("run-dataset-experiment", () => {
+  it("sends a list input as JSON", async () => {
+    const { sent } = await callTool(
+      "run-dataset-experiment",
+      { datasetName: "d", promptName: "p", model: "m", runName: "r" },
+      (r) => {
+        if (r.path.endsWith("/chat/completions")) return [200, { choices: [{ message: { content: "ok" } }] }];
+        if (r.path === "/api/public/dataset-items") return [200, { data: [{ id: "i1", input: [{ role: "user" }] }], meta: {} }];
+        if (r.path.startsWith("/api/public/v2/prompts/")) {
+          return [200, { name: "p", version: 1, type: "text", prompt: "Q {{input}}", config: {}, labels: [], tags: [] }];
+        }
+      },
+      { LANGFUSE_AI_GATEWAY_PUBLIC_URL: "https://gateway.test", LANGFUSE_GATEWAY_KEY: "gw-test" }
+    );
+    const asked = sent.find((s) => s.path.endsWith("/chat/completions"))?.body.messages[0].content;
+    assert.equal(asked, 'Q [{"role":"user"}]');
+  });
+});
+
 describe("Langfuse v3 servers", () => {
   it("links the dataset run, because v3 accepts the spans but ignores the experiment", async () => {
     const { sent, out, text } = await callTool(

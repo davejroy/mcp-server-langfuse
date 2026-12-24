@@ -10,6 +10,7 @@
 import crypto from "node:crypto";
 import { boundedFetch } from "./guardrails.js";
 import { redactSecrets } from "./security.js";
+import { trimSlashes } from "./url.js";
 
 export interface SelfTracerOptions {
   enabled: boolean;
@@ -37,7 +38,7 @@ export class SelfTracer {
     this.authHeader = `Basic ${Buffer.from(
       `${opts.publicKey}:${opts.secretKey}`
     ).toString("base64")}`;
-    this.otlpEndpoint = `${opts.baseUrl.replace(/\/+$/, "")}/api/public/otel/v1/traces`;
+    this.otlpEndpoint = `${trimSlashes(opts.baseUrl)}/api/public/otel/v1/traces`;
   }
 
   /**

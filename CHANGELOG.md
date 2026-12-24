@@ -29,6 +29,9 @@ See [`MIGRATION.md`](MIGRATION.md) for upgrade steps.
 - `mcp-server-langfuse verify-audit <file>` and `--version`.
 - Posture checks for scopes, outbound allowlist and protected labels; audit webhook failures are counted.
 
+- **CI gates:** every tool runs against real Langfuse v4 and v3 servers, plus minimum coverage, SonarQube's lint rules, property-based tests, tool-definition checks, a package install test and OpenSSF Scorecard minimums. Releases need all of them.
+- Every tool argument has a description. `server.json` and `glama.json` for the MCP Registry and Glama.
+
 ### Changed
 - `server.ts` is split into seven toolset modules under `src/tools/`. `src/tools/catalog.ts` is the single source for titles and annotations, and startup fails if a tool is missing from it or a write tool has no approval spec.
 - The prompt cache is per project, capped at 500 entries, and cleared for a prompt when this server writes to it.
@@ -46,7 +49,10 @@ See [`MIGRATION.md`](MIGRATION.md) for upgrade steps.
   - `analyze-reasoning-efficiency` missed `output_reasoning_tokens` and similar keys.
   - `get-skill` failed for prompts whose names the Skills API does not accept, such as `team/greeting`.
   - `forecast-spend-burn-rate` divided by calendar days touched, not by the window. `daysSampled` is now `lookbackDays` and `daysWithSpend`.
+  - `run-dataset-experiment` sent dataset inputs that are lists to the model as `[object Object]`.
+  - Malformed usage values made `analyze-reasoning-efficiency` fail.
   - On v3, `run-dataset-experiment` left no dataset run, `trace-agent-handoffs` had no cost or latency, and `scan-traces-for-policy-violations` read only trace input and output.
+- Trailing slashes in URLs and token claims are trimmed in linear time.
 - Malformed prompt or dataset names no longer count towards the circuit breaker.
 - `run-dataset-experiment` records failed items with their error. They were dropped from the experiment, and one network error aborted the whole run. The result now has `failedItems`.
 - `detect-agent-anomalies` judges loops and context growth within each trace, so unrelated requests that share a name are no longer reported as a loop. Loops now name their trace.

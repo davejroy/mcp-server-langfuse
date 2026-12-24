@@ -54,15 +54,15 @@ export function registerEvaluationTools(t: ToolContext): void {
     "write",
     "Attach a NUMERIC, CATEGORICAL, or BOOLEAN evaluation score to a Langfuse trace or observation.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      traceId: z.string().max(INPUT_LIMITS.id).min(1),
-      name: z.string().max(INPUT_LIMITS.name).min(1),
-      value: z.union([z.number().finite(), z.string().max(1024)]),
-      dataType: z.enum(["NUMERIC", "CATEGORICAL", "BOOLEAN"]).optional(),
-      observationId: z.string().max(INPUT_LIMITS.id).optional(),
-      configId: z.string().max(INPUT_LIMITS.id).optional(),
-      comment: z.string().max(INPUT_LIMITS.comment).optional(),
-      id: z.string().max(INPUT_LIMITS.id).optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      traceId: z.string().max(INPUT_LIMITS.id).min(1).describe("ID of the trace to score."),
+      name: z.string().max(INPUT_LIMITS.name).min(1).describe("Score name, e.g. 'accuracy'. Use the score config's name when one exists."),
+      value: z.union([z.number(), z.string().max(1024)]).describe("Number for NUMERIC, 0 or 1 for BOOLEAN, category label for CATEGORICAL."),
+      dataType: z.enum(["NUMERIC", "CATEGORICAL", "BOOLEAN"]).optional().describe("Score type. Omit to infer it from the value or the score config."),
+      observationId: z.string().max(INPUT_LIMITS.id).optional().describe("Score this observation of the trace instead of the whole trace."),
+      configId: z.string().max(INPUT_LIMITS.id).optional().describe("Score config to validate against (see list-score-configs)."),
+      comment: z.string().max(INPUT_LIMITS.comment).optional().describe("Reason for the score, shown in Langfuse."),
+      id: z.string().max(INPUT_LIMITS.id).optional().describe("Your own score ID. Sending the same ID again updates that score."),
     },
     async (args) => {
       try {
@@ -115,12 +115,12 @@ export function registerEvaluationTools(t: ToolContext): void {
     "read",
     "List evaluation scores in Langfuse within a bounded time window (Scores API v3 on Langfuse v4, legacy fallback on v3).",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      fromTimestamp: timestamp().optional(),
-      toTimestamp: timestamp().optional(),
-      name: z.string().max(INPUT_LIMITS.name).optional(),
-      source: z.enum(["API", "EVAL", "ANNOTATION"]).optional(),
-      limit: z.coerce.number().int().min(1).max(100).default(25),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      fromTimestamp: timestamp().optional().describe("Start of the time window (ISO 8601)."),
+      toTimestamp: timestamp().optional().describe("End of the time window (ISO 8601). Defaults to now."),
+      name: z.string().max(INPUT_LIMITS.name).optional().describe("Only scores with this name."),
+      source: z.enum(["API", "EVAL", "ANNOTATION"]).optional().describe("Only scores from the API, from an evaluator (EVAL) or from a person (ANNOTATION)."),
+      limit: z.coerce.number().int().min(1).max(100).default(25).describe("Maximum number of results to return."),
       cursor: z.string().max(INPUT_LIMITS.cursor).optional().describe("Langfuse v4 pagination cursor from a previous call."),
       page: z.coerce.number().int().min(1).default(1).describe("Legacy (Langfuse v3) page number."),
     },
@@ -145,7 +145,7 @@ export function registerEvaluationTools(t: ToolContext): void {
                 page: args.page,
               });
               return {
-                data: legacy.data as unknown as Array<Record<string, unknown>>,
+                data: legacy.data,
                 meta: legacy.meta,
               };
             },
@@ -169,9 +169,9 @@ export function registerEvaluationTools(t: ToolContext): void {
     "read",
     "List defined ScoreConfig schemas in Langfuse so evaluators enforce consistent score names and bounds.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      limit: z.coerce.number().int().min(1).max(100).default(50),
-      page: z.coerce.number().int().min(1).default(1),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      limit: z.coerce.number().int().min(1).max(100).default(50).describe("Maximum number of results to return."),
+      page: z.coerce.number().int().min(1).default(1).describe("Page number, starting at 1."),
     },
     async (args) => {
       try {
@@ -194,9 +194,9 @@ export function registerEvaluationTools(t: ToolContext): void {
     "read",
     "List Langfuse annotation queues (human review queues) with the score configs each one collects.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      limit: z.coerce.number().int().min(1).max(100).default(50),
-      page: z.coerce.number().int().min(1).default(1),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      limit: z.coerce.number().int().min(1).max(100).default(50).describe("Maximum number of results to return."),
+      page: z.coerce.number().int().min(1).default(1).describe("Page number, starting at 1."),
     },
     async (args) => {
       try {
@@ -216,10 +216,10 @@ export function registerEvaluationTools(t: ToolContext): void {
     "write",
     "Send a trace, observation or session to a Langfuse annotation queue for human review (for example a finding from detect-agent-anomalies or scan-traces-for-policy-violations).",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
       queueId: z.string().min(1).max(INPUT_LIMITS.id).describe("Annotation queue ID (see list-annotation-queues)."),
       objectId: z.string().min(1).max(INPUT_LIMITS.id).describe("ID of the trace, observation or session."),
-      objectType: z.enum(["TRACE", "OBSERVATION", "SESSION"]).default("TRACE"),
+      objectType: z.enum(["TRACE", "OBSERVATION", "SESSION"]).default("TRACE").describe("What objectId refers to."),
     },
     async (args) => {
       try {
@@ -251,8 +251,8 @@ export function registerEvaluationTools(t: ToolContext): void {
     "write",
     "Attach a comment to a Langfuse trace, observation, session or prompt, visible to reviewers in the Langfuse UI.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      objectType: z.enum(["TRACE", "OBSERVATION", "SESSION", "PROMPT"]),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      objectType: z.enum(["TRACE", "OBSERVATION", "SESSION", "PROMPT"]).describe("What objectId refers to."),
       objectId: z.string().min(1).max(INPUT_LIMITS.id).describe("ID of the object to comment on."),
       content: z.string().min(1).max(5000).describe("Comment text (Markdown)."),
     },

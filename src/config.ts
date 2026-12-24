@@ -6,6 +6,8 @@
  * auth, rate limiting, circuit breaking, and OpenTelemetry self-tracing.
  */
 
+import { trimSlashes } from "./url.js";
+
 export type McpTransportMode = "stdio" | "http";
 export type LangfuseApiVersionMode = "auto" | "v4" | "v1";
 
@@ -240,7 +242,7 @@ function parseBoolean(raw: string | undefined, fallback = false): boolean {
 }
 
 function validateUrl(url: string, name: string): string {
-  const cleaned = url.trim().replace(/\/+$/, "");
+  const cleaned = trimSlashes(url.trim());
   try {
     new URL(cleaned);
   } catch {

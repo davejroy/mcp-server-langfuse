@@ -8,7 +8,7 @@ Only the latest released minor version (currently 3.0.x) receives security fixes
 
 Please do not open a public issue for a security problem.
 
-Use GitHub's private vulnerability reporting on this repository (Security tab, "Report a vulnerability"). Include the version, transport (`stdio` or `http`), a reproduction, and the impact you see. You should get an acknowledgement within 7 days.
+Use GitHub's private vulnerability reporting: https://github.com/davejroy/mcp-server-langfuse/security/advisories/new (Security tab, "Report a vulnerability"). Include the version, transport (`stdio` or `http`), a reproduction, and the impact you see. You should get an acknowledgement within 7 days.
 
 ## Scope
 

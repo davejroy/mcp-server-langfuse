@@ -23,6 +23,7 @@ env:
   # see these; bump deliberately).
   SEMGREP_IMAGE: semgrep/semgrep:1.189.0@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
   GITLEAKS_IMAGE: zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+  SCORECARD_IMAGE: ghcr.io/ossf/scorecard:v5.7.0@sha256:70b14bcf41b0a1dda48742257a95bf284f81a6dca866e5c96e3f533bb102666f
   TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
 
 jobs:
@@ -61,6 +62,107 @@ jobs:
         run: npm test
       - name: Dependency audit (blocking on high/critical)
         run: npm audit --audit-level=high --omit=dev
+
+  coverage:
+    name: Coverage gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - name: Tests with minimum line, branch and function coverage
+        run: npm run test:coverage
+      # Off until the repository variable CODECOV_ENABLED is set to "true".
+      - name: Upload to Codecov
+        if: vars.CODECOV_ENABLED == 'true'
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          files: lcov.info
+          fail_ci_if_error: false
+
+  lint:
+    name: Lint (SonarQube rules)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - run: npm ci --ignore-scripts --prefix tools/lint
+      - run: npm run lint
+
+  live-langfuse:
+    name: Every tool on a real Langfuse (${{ matrix.langfuse }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        langfuse: [v4, v3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Start Langfuse and run every tool
+        env:
+          LANGFUSE_MAJOR: ${{ matrix.langfuse }}
+        run: bash scripts/live-langfuse.sh "$LANGFUSE_MAJOR"
+
+  package:
+    name: Package installs and starts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Validate server.json against the MCP Registry schema
+        run: |
+          curl -fsS "$(jq -r '."$schema"' server.json)" -o "$RUNNER_TEMP/schema.json"
+          pipx run check-jsonschema==0.40.0 --schemafile "$RUNNER_TEMP/schema.json" server.json
+      - name: Install the packed tarball in an empty project
+        run: | # zizmor: ignore[adhoc-packages] (the package under test)
+          npm pack --pack-destination "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app"
+          npm init -y > /dev/null
+          npm install --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/*.tgz
+          want="$(jq -r .version "$GITHUB_WORKSPACE/package.json")"
+          npx --no-install mcp-server-langfuse --version | tee version.txt
+          grep -qF "$want" version.txt
+
+  scorecard:
+    name: OpenSSF Scorecard gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Score the files, every check must reach its minimum
+        run: bash scripts/check-scorecard.sh
 
   sbom:
     name: CycloneDX SBOM
@@ -201,7 +303,7 @@ jobs:
   publish-image:
     name: Publish signed image (tags only)
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [crypto-baseline, build-and-test, gitleaks, semgrep, trivy-fs, trivy-image, zizmor, codeql]
+    needs: [crypto-baseline, build-and-test, coverage, lint, live-langfuse, package, scorecard, gitleaks, semgrep, trivy-fs, trivy-image, zizmor, codeql]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release

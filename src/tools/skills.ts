@@ -33,7 +33,7 @@ export function registerSkillsTools(t: ToolContext): void {
     "read",
     "List versioned agent skills in Langfuse. Uses the native Skills API; on Langfuse versions without it, lists prompts tagged 'skill' (or skillTag).",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional().describe("Optional Langfuse project profile name."),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
       search: z.string().max(INPUT_LIMITS.name).optional().describe("Free-text search over names and descriptions (native API)."),
       tag: z.string().max(INPUT_LIMITS.name).optional().describe("Filter by tag (native API)."),
       label: z.string().max(INPUT_LIMITS.label).optional().describe("Prompt label for the tagged-prompt fallback."),
@@ -42,8 +42,8 @@ export function registerSkillsTools(t: ToolContext): void {
         .max(INPUT_LIMITS.name)
         .default("skill")
         .describe("Tag that marks skills in the tagged-prompt fallback (default 'skill')."),
-      page: z.coerce.number().int().min(1).default(1),
-      limit: z.coerce.number().int().min(1).max(100).default(50),
+      page: z.coerce.number().int().min(1).default(1).describe("Page number, starting at 1."),
+      limit: z.coerce.number().int().min(1).max(100).default(50).describe("Maximum number of results to return."),
     },
     async (args) => {
       try {
@@ -101,7 +101,7 @@ export function registerSkillsTools(t: ToolContext): void {
     "read",
     "Load one versioned agent skill (SKILL.md and its files) from Langfuse. Uses the native Skills API; falls back to a tagged prompt.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional().describe("Optional Langfuse project profile name."),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
       name: z.string().min(1).max(INPUT_LIMITS.name).describe("Skill name in Langfuse."),
       label: z.string().max(INPUT_LIMITS.label).optional().describe("Skill label (defaults to the configured default label)."),
       version: z.coerce.number().int().positive().optional().describe("Specific numeric skill version."),

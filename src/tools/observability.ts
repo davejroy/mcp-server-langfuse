@@ -26,14 +26,14 @@ export function registerObservabilityTools(t: ToolContext): void {
     "read",
     "Query Langfuse traces within a bounded time window (defaults to last 24h) filtered by name, userId, sessionId, or tags. On Langfuse v4 traces are reconstructed from root observations (Observations API v2) with per-trace cost; pass the returned cursor to page.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      fromTimestamp: timestamp().optional(),
-      toTimestamp: timestamp().optional(),
-      name: z.string().max(INPUT_LIMITS.name).optional(),
-      userId: z.string().max(INPUT_LIMITS.id).optional(),
-      sessionId: z.string().max(INPUT_LIMITS.id).optional(),
-      tags: stringList().optional(),
-      limit: z.coerce.number().int().min(1).max(100).default(20),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      fromTimestamp: timestamp().optional().describe("Start of the time window (ISO 8601). Defaults to 24 hours ago."),
+      toTimestamp: timestamp().optional().describe("End of the time window (ISO 8601). Defaults to now."),
+      name: z.string().max(INPUT_LIMITS.name).optional().describe("Only traces with exactly this name."),
+      userId: z.string().max(INPUT_LIMITS.id).optional().describe("Only results for this user ID."),
+      sessionId: z.string().max(INPUT_LIMITS.id).optional().describe("Only traces in this session."),
+      tags: stringList().optional().describe("Only results that have all of these tags."),
+      limit: z.coerce.number().int().min(1).max(100).default(20).describe("Maximum number of results to return."),
       cursor: z.string().max(INPUT_LIMITS.cursor).optional().describe("Langfuse v4 pagination cursor from a previous call."),
       page: z.coerce.number().int().min(1).default(1).describe("Legacy (Langfuse v3) page number."),
     },
@@ -104,10 +104,10 @@ export function registerObservabilityTools(t: ToolContext): void {
     "read",
     "Retrieve full details of a single Langfuse trace by ID, including nested observations, latency, and cost. On Langfuse v4 the trace is rebuilt from its observations (default lookback 30 days; widen with fromTimestamp/toTimestamp).",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
       traceId: z.string().max(INPUT_LIMITS.id).min(1).describe("Langfuse trace ID."),
-      fromTimestamp: timestamp().optional(),
-      toTimestamp: timestamp().optional(),
+      fromTimestamp: timestamp().optional().describe("Start of the lookup window (ISO 8601). Defaults to 30 days ago."),
+      toTimestamp: timestamp().optional().describe("End of the time window (ISO 8601). Defaults to now."),
     },
     async (args) => {
       try {
@@ -141,20 +141,20 @@ export function registerObservabilityTools(t: ToolContext): void {
     "read",
     "Query Langfuse observations (GENERATION, SPAN, EVENT) using v2 Observations API on Langfuse v4 with automatic v1 fallback on v3.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      fromStartTime: timestamp().optional(),
-      toStartTime: timestamp().optional(),
-      traceId: z.string().max(INPUT_LIMITS.id).optional(),
-      name: z.string().max(INPUT_LIMITS.name).optional(),
-      type: z.enum(["GENERATION", "SPAN", "EVENT"]).optional(),
-      level: z.enum(["DEBUG", "DEFAULT", "WARNING", "ERROR"]).optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      fromStartTime: timestamp().optional().describe("Earliest observation start time (ISO 8601). Defaults to 24 hours ago."),
+      toStartTime: timestamp().optional().describe("Latest observation start time (ISO 8601). Defaults to now."),
+      traceId: z.string().max(INPUT_LIMITS.id).optional().describe("Only observations of this trace."),
+      name: z.string().max(INPUT_LIMITS.name).optional().describe("Only observations with exactly this name."),
+      type: z.enum(["GENERATION", "SPAN", "EVENT"]).optional().describe("Only observations of this type."),
+      level: z.enum(["DEBUG", "DEFAULT", "WARNING", "ERROR"]).optional().describe("Only observations with this level; ERROR finds failures."),
       fields: z
         .string()
         .max(256)
         .regex(/^[A-Za-z0-9_, ]*$/, "comma-separated field group names")
         .optional()
         .describe("v2 field groups, e.g. 'core,basic,usage,io' (default 'core,basic')."),
-      limit: z.coerce.number().int().min(1).max(100).default(25),
+      limit: z.coerce.number().int().min(1).max(100).default(25).describe("Maximum number of results to return."),
       cursor: z.string().max(INPUT_LIMITS.cursor).optional().describe("Langfuse v4 pagination cursor from a previous call."),
       page: z.coerce.number().int().min(1).default(1).describe("Legacy (Langfuse v3) page number."),
     },
@@ -215,10 +215,10 @@ export function registerObservabilityTools(t: ToolContext): void {
     "read",
     "List multi-turn agent or workflow sessions in Langfuse within a bounded time window (default 7 days). On Langfuse v4 sessions are aggregated from root observations (Observations API v2), sorted by most recent activity.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      fromTimestamp: timestamp().optional(),
-      toTimestamp: timestamp().optional(),
-      limit: z.coerce.number().int().min(1).max(100).default(20),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      fromTimestamp: timestamp().optional().describe("Start of the time window (ISO 8601). Defaults to 7 days ago."),
+      toTimestamp: timestamp().optional().describe("End of the time window (ISO 8601). Defaults to now."),
+      limit: z.coerce.number().int().min(1).max(100).default(20).describe("Maximum number of results to return."),
       maxScanRows: z.coerce.number()
         .int()
         .min(100)
@@ -279,10 +279,10 @@ export function registerObservabilityTools(t: ToolContext): void {
     "read",
     "Fetch a specific Langfuse session and its associated traces by session ID (default lookback 30 days; widen with fromTimestamp/toTimestamp).",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      sessionId: z.string().max(INPUT_LIMITS.id).min(1),
-      fromTimestamp: timestamp().optional(),
-      toTimestamp: timestamp().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      sessionId: z.string().max(INPUT_LIMITS.id).min(1).describe("Langfuse session ID."),
+      fromTimestamp: timestamp().optional().describe("Start of the lookup window (ISO 8601). Defaults to 30 days ago."),
+      toTimestamp: timestamp().optional().describe("End of the time window (ISO 8601). Defaults to now."),
     },
     async (args) => {
       try {
@@ -318,14 +318,14 @@ export function registerObservabilityTools(t: ToolContext): void {
     "read",
     "Retrieve aggregated daily cost, token usage, trace counts, and model breakdown (tries Metrics API v2 on Langfuse v4 with automatic v1 daily metrics fallback).",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      fromTimestamp: timestamp().optional(),
-      toTimestamp: timestamp().optional(),
-      traceName: z.string().max(INPUT_LIMITS.name).optional(),
-      userId: z.string().max(INPUT_LIMITS.id).optional(),
-      tags: stringList().optional(),
-      limit: z.coerce.number().int().min(1).max(100).default(30),
-      page: z.coerce.number().int().min(1).default(1),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      fromTimestamp: timestamp().optional().describe("Start of the time window (ISO 8601)."),
+      toTimestamp: timestamp().optional().describe("End of the time window (ISO 8601). Defaults to now."),
+      traceName: z.string().max(INPUT_LIMITS.name).optional().describe("Only traces with exactly this name."),
+      userId: z.string().max(INPUT_LIMITS.id).optional().describe("Only results for this user ID."),
+      tags: stringList().optional().describe("Only results that have all of these tags."),
+      limit: z.coerce.number().int().min(1).max(100).default(30).describe("Maximum number of days to return."),
+      page: z.coerce.number().int().min(1).default(1).describe("Page number, starting at 1."),
     },
     async (args) => {
       try {

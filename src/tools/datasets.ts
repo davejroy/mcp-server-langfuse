@@ -27,9 +27,9 @@ export function registerDatasetsTools(t: ToolContext): void {
     "read",
     "List evaluation datasets stored in Langfuse.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      limit: z.coerce.number().int().min(1).max(100).default(25),
-      page: z.coerce.number().int().min(1).default(1),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      limit: z.coerce.number().int().min(1).max(100).default(25).describe("Maximum number of results to return."),
+      page: z.coerce.number().int().min(1).default(1).describe("Page number, starting at 1."),
     },
     async (args) => {
       try {
@@ -52,12 +52,12 @@ export function registerDatasetsTools(t: ToolContext): void {
     "read",
     "List experiment runs for a specific Langfuse dataset (Experiments API on Langfuse v4, legacy dataset-runs fallback on v3).",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      datasetName: z.string().max(INPUT_LIMITS.name).min(1),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      datasetName: z.string().max(INPUT_LIMITS.name).min(1).describe("Exact name of the Langfuse dataset."),
       fromStartTime: timestamp()
         .optional()
         .describe("Earliest experiment start to include (Langfuse v4 requires a bound; default 90 days)."),
-      limit: z.coerce.number().int().min(1).max(100).default(20),
+      limit: z.coerce.number().int().min(1).max(100).default(20).describe("Maximum number of results to return."),
       cursor: z.string().max(INPUT_LIMITS.cursor).optional().describe("Langfuse v4 pagination cursor from a previous call."),
       page: z.coerce.number().int().min(1).default(1).describe("Legacy (Langfuse v3) page number."),
     },
@@ -97,15 +97,15 @@ export function registerDatasetsTools(t: ToolContext): void {
     "write",
     "Automation: fetch a production trace by ID and save its input/output directly into a Langfuse dataset as a regression test item linked to sourceTraceId.",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
-      traceId: z.string().max(INPUT_LIMITS.id).min(1),
-      datasetName: z.string().max(INPUT_LIMITS.name).min(1),
-      expectedOutput: safeJson().optional(),
-      metadata: safeRecord().optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      traceId: z.string().max(INPUT_LIMITS.id).min(1).describe("ID of the trace to copy into the dataset."),
+      datasetName: z.string().max(INPUT_LIMITS.name).min(1).describe("Exact name of the existing dataset to add the item to."),
+      expectedOutput: safeJson().optional().describe("Correct output for this case. Defaults to the trace's own output."),
+      metadata: safeRecord().optional().describe("Extra metadata to store on the dataset item."),
       fromTimestamp: timestamp()
         .optional()
         .describe("Trace lookup window start (Langfuse v4; default 30 days back)."),
-      toTimestamp: timestamp().optional(),
+      toTimestamp: timestamp().optional().describe("End of the time window (ISO 8601). Defaults to now."),
     },
     async (args) => {
       try {
@@ -159,7 +159,7 @@ export function registerDatasetsTools(t: ToolContext): void {
     "write",
     "Automation: run a Langfuse prompt version against items in a dataset via the Langfuse AI Gateway and record the results as a Langfuse experiment (OTel experiment spans on Langfuse v4, dataset-run-items on v3).",
     {
-      project: z.string().max(INPUT_LIMITS.project).optional(),
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
       datasetName: z.string().max(INPUT_LIMITS.name).min(1).describe("Target Langfuse dataset name."),
       promptName: z.string().max(INPUT_LIMITS.name).min(1).describe("Langfuse prompt name to evaluate."),
       promptLabel: z.string().max(INPUT_LIMITS.label).optional().describe("Prompt label (e.g. 'staging' or 'production')."),
@@ -215,7 +215,7 @@ export function registerDatasetsTools(t: ToolContext): void {
                 vars[k] = typeof v === "string" ? v : JSON.stringify(v);
               }
             } else if (item.input !== undefined) {
-              vars.input = String(item.input);
+              vars.input = typeof item.input === "string" ? item.input : JSON.stringify(item.input);
             }
 
             const messages =

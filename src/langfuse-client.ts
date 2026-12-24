@@ -47,7 +47,7 @@ export function isResponseLike(
     value !== null &&
     typeof (value as { status?: unknown }).status === "number" &&
     typeof (value as { text?: unknown }).text === "function" &&
-    "headers" in (value as object)
+    "headers" in value
   );
 }
 

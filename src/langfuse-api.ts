@@ -15,6 +15,7 @@ import { randomUUID } from "node:crypto";
 import type { LangfuseClient } from "@langfuse/client";
 import type { LangfuseProjectProfile } from "./config.js";
 import { boundedFetch } from "./guardrails.js";
+import { trimSlashes } from "./url.js";
 
 type Sdk = LangfuseClient["api"];
 type Fn = (...args: never[]) => unknown;
@@ -72,7 +73,7 @@ export function basicAuth(profile: LangfuseProjectProfile): string {
 
 /** Joins a profile base URL and an API path. */
 export function apiUrl(profile: LangfuseProjectProfile, pathWithQuery: string): string {
-  return `${profile.baseUrl.replace(/\/+$/, "")}${pathWithQuery}`;
+  return `${trimSlashes(profile.baseUrl)}${pathWithQuery}`;
 }
 
 /** Encodes one path segment. `.` and `..` would survive encoding and be resolved by URL parsing. */

@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import type http from "node:http";
 import { boundedFetch } from "./guardrails.js";
 import { isBlockedMetadataHost } from "./security.js";
+import { trimSlashes } from "./url.js";
 
 export interface HttpAuthConfig {
   /** Static Bearer token (optional, compared in constant time). */
@@ -58,7 +59,7 @@ export const JWT_CLOCK_SKEW_SECONDS = 60;
 export function expectedAudiences(config: HttpAuthConfig): string[] {
   if (config.oauthAudience) return [config.oauthAudience];
   if (config.publicUrl) {
-    const base = config.publicUrl.replace(/\/+$/, "");
+    const base = trimSlashes(config.publicUrl);
     return [`${base}${config.httpPath}`, base];
   }
   return [];
@@ -206,10 +207,10 @@ export function buildProtectedResourceMetadata(
   config: HttpAuthConfig
 ): Record<string, unknown> | null {
   if (!config.oauthIssuer) return null;
-  const resourceBase = (config.publicUrl ?? "").replace(/\/+$/, "");
+  const resourceBase = trimSlashes(config.publicUrl ?? "");
   return {
     resource: resourceBase ? `${resourceBase}${config.httpPath}` : config.httpPath,
-    authorization_servers: [config.oauthIssuer.replace(/\/+$/, "")],
+    authorization_servers: [trimSlashes(config.oauthIssuer)],
     bearer_methods_supported: ["header"],
     scopes_supported: ["mcp:read", "mcp:write"],
   };
@@ -220,7 +221,7 @@ export function buildWwwAuthenticateHeader(config: HttpAuthConfig, insufficientS
   // RFC 6750: tells an OAuth client to ask for more scope, not a new login.
   if (insufficientScope) parts.push('error="insufficient_scope"', 'scope="mcp:read mcp:write"');
   if (config.oauthIssuer && config.publicUrl) {
-    const metaUrl = `${config.publicUrl.replace(/\/+$/, "")}/.well-known/oauth-protected-resource`;
+    const metaUrl = `${trimSlashes(config.publicUrl)}/.well-known/oauth-protected-resource`;
     parts.push(`resource_metadata="${metaUrl}"`);
   }
   return parts.join(", ");
@@ -230,9 +231,9 @@ function validateJwtClaims(
   claims: Record<string, unknown>,
   config: HttpAuthConfig
 ): boolean {
-  const expectedIssuer = (config.oauthIssuer ?? "").replace(/\/+$/, "");
+  const expectedIssuer = trimSlashes(config.oauthIssuer ?? "");
   const actualIssuer =
-    typeof claims.iss === "string" ? claims.iss.replace(/\/+$/, "") : "";
+    typeof claims.iss === "string" ? trimSlashes(claims.iss) : "";
   const nowSec = Math.floor(Date.now() / 1000);
   const skew = JWT_CLOCK_SKEW_SECONDS;
   const expOk = typeof claims.exp === "number" && claims.exp + skew > nowSec;
@@ -243,7 +244,7 @@ function validateJwtClaims(
   const audiences = expectedAudiences(config);
   const tokenAud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
   const audOk =
-    audiences.length > 0 && tokenAud.some((a) => typeof a === "string" && audiences.includes(a.replace(/\/+$/, "")));
+    audiences.length > 0 && tokenAud.some((a) => typeof a === "string" && audiences.includes(trimSlashes(a)));
   return actualIssuer === expectedIssuer && expOk && nbfOk && iatOk && audOk;
 }
 
@@ -285,7 +286,7 @@ export function clientIp(
   if (trustedProxies.length > 0) {
     const trusted = new Set(trustedProxies.map(normalizeIp));
     if (!trusted.has(normalizeIp(peer))) return peer;
-    return (hops.reverse().find((h) => !trusted.has(h)) ?? peer).slice(0, 64);
+    return (hops.toReversed().find((h) => !trusted.has(h)) ?? peer).slice(0, 64);
   }
   if (trustProxy && hops[0]) return hops[0].slice(0, 64);
   return peer;

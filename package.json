@@ -15,10 +15,12 @@
     "typecheck": "tsc --noEmit",
     "start": "node ./build/src/index.js",
     "start:http": "MCP_TRANSPORT=http node ./build/src/index.js",
-    "test": "npm run build && node --test build/test/*.test.js"
+    "test": "npm run build && node --test build/test/*.test.js",
+    "test:coverage": "npm run build && node --test --enable-source-maps --experimental-test-coverage --test-coverage-exclude=\"**/test/**\" --test-coverage-lines=80 --test-coverage-branches=75 --test-coverage-functions=80 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=lcov.info build/test/*.test.js",
+    "lint": "tools/lint/node_modules/.bin/eslint -c tools/lint/eslint.config.js --suppressions-location tools/lint/suppressions.json src"
   },
   "files": [
-    "build",
+    "build/src",
     "configs",
     "README.md",
     "CHANGELOG.md",
@@ -34,6 +36,7 @@
   },
   "devDependencies": {
     "@types/node": "24.19.5",
+    "fast-check": "5.0.1",
     "typescript": "7.1.2"
   },
   "repository": {
@@ -62,5 +65,6 @@
   ],
   "publishConfig": {
     "access": "public"
-  }
+  },
+  "mcpName": "io.github.davejroy/mcp-server-langfuse"
 }
