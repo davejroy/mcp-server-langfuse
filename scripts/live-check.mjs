@@ -427,8 +427,30 @@ async function seededChecks() {
   check("every write asked for approval", prompts >= 10, `${prompts} prompts`);
 }
 
+/** Stops early on a wrong key, describing its shape without printing any of it. */
+async function checkKeys() {
+  const shape = (label, value, prefix) => {
+    const notes = [`${value.length} characters`];
+    if (!value.startsWith(prefix)) notes.push(`does not start with ${prefix}`);
+    if (value !== value.trim() || /\s/.test(value)) notes.push("contains whitespace");
+    return `  ${label}: ${notes.join(", ")}`;
+  };
+  try {
+    await rest("GET", "/api/public/projects");
+  } catch (error) {
+    if (!/HTTP 40[13]/.test(String(error))) throw error;
+    console.error(`${base} refused these keys. Nothing else was run.`);
+    console.error(shape("public key", pub, "pk-lf-"));
+    console.error(shape("secret key", sec, "sk-lf-"));
+    if (pub.startsWith("sk-lf-") && sec.startsWith("pk-lf-")) console.error("  The two keys look swapped.");
+    console.error("Both keys must come from the same project on this host and still be listed under Settings, API Keys.");
+    process.exit(2);
+  }
+}
+
 const started = Date.now();
 try {
+  await checkKeys();
   await connect();
   const tools = (await client.listTools()).tools.map((t) => t.name);
   console.log(`${tools.length} tools, ${SEED ? "seeded read/write" : "read-only"} run\n`);
