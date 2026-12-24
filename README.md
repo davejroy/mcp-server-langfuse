@@ -30,7 +30,7 @@ To re-run the verification checks at any time (works with `.env` or `infisical r
 ./scripts/smoke-test.sh
 ```
 
-## Tool Catalog (30 Tools + Native MCP Prompts + Resources)
+## Tool Catalog (34 Tools + Native MCP Prompts + Resources)
 
 | Category | Tools / Capabilities | Purpose |
 | --- | --- | --- |
@@ -38,16 +38,18 @@ To re-run the verification checks at any time (works with `.env` or `infisical r
 | **Resources** | `langfuse://health`, `langfuse://prompts/{name}/{label}`, `langfuse://traces/{traceId}`, `langfuse://datasets/{name}` | Read-only context (honours `MCP_ENABLED_TOOLS`, audited) |
 | **Projects** | `list-projects` | Multi-project / environment profiles |
 | **Prompt Lifecycle** | `get-prompts`, `get-prompt`, `create-prompt`, `promote-prompt-label`, `diff-prompt-versions` | Filter by label/tag, inspect model `config` + lint warnings, create versions, promote/rollback labels |
-| **Skills** | `list-skills`, `get-skill` | Progressive discovery of versioned skills stored as prompts |
+| **Skills** | `list-skills`, `get-skill` | Versioned skills from the native Skills API, or prompts tagged `skill` on older Langfuse |
 | **Observability** | `list-traces`, `get-trace`, `list-observations`, `list-sessions`, `get-session`, `get-daily-metrics`, `trace-agent-handoffs` | Bounded-window trace/span/generation inspection, sessions, daily cost & token metrics |
-| **Evaluations** | `create-score`, `list-scores`, `list-score-configs`, `audit-evaluator-drift` | Scores, ScoreConfig schemas, evaluator drift |
+| **Evaluations** | `create-score`, `list-scores`, `list-score-configs`, `list-annotation-queues`, `add-to-annotation-queue`, `add-comment`, `audit-evaluator-drift` | Scores, ScoreConfig schemas, human review queues, comments, evaluator drift |
 | **Datasets** | `list-datasets`, `list-dataset-runs`, `promote-trace-to-dataset`, `run-dataset-experiment` | Regression datasets from production traces, experiment runs |
 | **Self-Hosted Ops** | `check-ai-gateway`, `audit-langfuse-health` | AI Gateway TLS/models and Langfuse config hygiene |
-| **Agent Governance** | `detect-agent-anomalies`, `analyze-reasoning-efficiency`, `forecast-spend-burn-rate`, `scan-traces-for-policy-violations`, `audit-cnsa2-posture` | Loop/cost anomalies, policy scans, deployment crypto posture |
+| **Agent Governance** | `detect-agent-anomalies`, `analyze-reasoning-efficiency`, `forecast-spend-burn-rate`, `scan-traces-for-policy-violations`, `audit-cnsa2-posture`, `verify-audit-chain` | Loop/cost anomalies, policy scans, deployment crypto posture, audit log verification |
 
-Write tools (`create-prompt`, `promote-prompt-label`, `create-score`, `promote-trace-to-dataset`, `run-dataset-experiment`) carry MCP `destructiveHint`/`idempotentHint` annotations, are removed by `MCP_READ_ONLY=true`, and can be gated behind a human approval token (see below). Read tools are annotated `readOnlyHint: true`.
+Write tools (`create-prompt`, `promote-prompt-label`, `create-score`, `add-to-annotation-queue`, `add-comment`, `promote-trace-to-dataset`, `run-dataset-experiment`) carry MCP `destructiveHint`/`idempotentHint` annotations, are removed by `MCP_READ_ONLY=true` and for OAuth callers without `mcp:write`, and can be gated behind human approval (see below). Read tools are annotated `readOnlyHint: true`.
 
-## Security & Robustness Guardrails (v2.3)
+Upgrading from 2.x? See [`MIGRATION.md`](MIGRATION.md).
+
+## Security & Robustness Guardrails
 
 Full details: [`docs/SECURITY-GUARDRAILS.md`](docs/SECURITY-GUARDRAILS.md).
 
@@ -56,7 +58,9 @@ Full details: [`docs/SECURITY-GUARDRAILS.md`](docs/SECURITY-GUARDRAILS.md).
 - **Limits everywhere:** body size, JSON depth/keys, batch size (20, each message rate-limited), per-tool timeout with cancellation of upstream requests, upstream response size and concurrency, pagination pages/rows, session count + idle eviction, in-flight requests, server header/request/keep-alive timeouts.
 - **Crash safety:** every tool/prompt/resource handler is wrapped (errors become redacted `isError` results), process-level `unhandledRejection`/`uncaughtException` guards, `SIGTERM` drain with a hard deadline, `/health` (liveness, minimal) vs `/ready` (readiness).
 - **Untrusted content:** Langfuse-sourced output is wrapped in `<untrusted-langfuse-data>` delimiters (`MCP_MARK_UNTRUSTED`), secrets are redacted, sizes capped.
-- **Human-in-the-loop writes:** with `MCP_REQUIRE_WRITE_APPROVAL=true`, write tools need a single-use HMAC-SHA-512 token that only a human can mint, out-of-band, with `MCP_APPROVAL_SECRET`:
+- **Outbound allowlist:** the server only calls hosts found in its own configuration (plus `MCP_OUTBOUND_ALLOWED_HOSTS`), never cloud metadata addresses, and does not follow redirects.
+- **OAuth scopes:** `mcp:read` tokens see read tools only; `mcp:write` tokens see everything.
+- **Human-in-the-loop writes:** assigning a protected label such as `production` needs a person's approval; with `MCP_REQUIRE_WRITE_APPROVAL=true` every write does. Clients that support MCP elicitation show a form where the person types the target name (`stdio` or stateful HTTP). Everywhere else, or with `MCP_APPROVAL_MODE=token`, a person mints a single-use HMAC-SHA-512 token out-of-band with `MCP_APPROVAL_SECRET`:
   ```bash
   docker exec -it mcp-server-langfuse node build/src/approve.js \
     --action promote-prompt-label --target 'default:my-prompt:v4->production'
@@ -84,11 +88,19 @@ Full details: [`docs/SECURITY-GUARDRAILS.md`](docs/SECURITY-GUARDRAILS.md).
 | `MCP_HTTP_SESSION_MODE` | `stateless` | `stateless` or `stateful` (SSE + sessions) |
 | `MCP_HTTP_MAX_SESSIONS` / `MCP_HTTP_SESSION_IDLE_MS` | `100` / `900000` | Stateful session cap and idle eviction |
 | `MCP_SHUTDOWN_TIMEOUT_MS` | `10000` | Hard deadline for graceful drain |
-| `MCP_REQUIRE_WRITE_APPROVAL` | `false` | Require an out-of-band approval token for write tools |
+| `MCP_REQUIRE_WRITE_APPROVAL` | `false` | Require a person's approval for every write tool |
+| `MCP_APPROVAL_MODE` | `auto` | `auto`: in-chat form or token. `token`: out-of-band token only |
+| `MCP_ALLOW_PRODUCTION_WRITES` | `false` | Assign protected labels without asking a person |
 | `MCP_APPROVAL_SECRET` | – | Key for approval tokens (>= 32 chars, distinct from `MCP_AUTH_TOKEN`) |
-| `MCP_PROTECTED_LABELS` | – | Extra labels guarded like `production` (the `LANGFUSE_DEFAULT_LABEL` is always protected) |
+| `MCP_PROTECTED_LABELS` | – | Extra labels that need approval like `production` (the `LANGFUSE_DEFAULT_LABEL` is always protected) |
 | `MCP_AUDIT_HMAC_KEY` | – | MAC key for audit entries and webhook signatures |
 | `MCP_OAUTH_AUDIENCE` | `MCP_PUBLIC_URL` + `MCP_HTTP_PATH` | Required audience in OAuth mode |
+| `MCP_OAUTH_REQUIRE_SCOPES` | `true` | Refuse OAuth tokens without `mcp:read` or `mcp:write` |
+| `MCP_OAUTH_ALLOWED_ALGS` | all supported | Subset of `RS256,RS384,RS512,ES256,ES384,ES512` |
+| `MCP_TRUSTED_PROXIES` | – | Proxy IPs whose `X-Forwarded-For` is trusted (safer than `MCP_TRUST_PROXY`) |
+| `MCP_OUTBOUND_ALLOWED_HOSTS` | – | Extra hosts (`host` or `host:port`) the server may call |
+| `MCP_TOOLSETS` | `all` | Tool groups: `platform,prompts,skills,observability,evaluation,datasets,governance` |
+| `MCP_STRUCTURED_OUTPUT` | `true` | Return `structuredContent` beside the text block |
 
 ## Build & Test
 
@@ -154,7 +166,7 @@ ChatGPT web requires an HTTPS Streamable HTTP endpoint. Deploy the included `Doc
 - [`docs/specs/adoption-advisor/SPEC.md`](docs/specs/adoption-advisor/SPEC.md): design of the `audit-langfuse-adoption` tool (not built yet).
 - [`docs/SECURITY-GUARDRAILS.md`](docs/SECURITY-GUARDRAILS.md): every limit, guard and env var.
 - [`docs/CNSA-2.0-HARDENING.md`](docs/CNSA-2.0-HARDENING.md): crypto posture.
-- [`GLOSSARY.md`](GLOSSARY.md), [`CHANGELOG.md`](CHANGELOG.md), [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md).
+- [`MIGRATION.md`](MIGRATION.md), [`GLOSSARY.md`](GLOSSARY.md), [`CHANGELOG.md`](CHANGELOG.md), [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Contributing
 

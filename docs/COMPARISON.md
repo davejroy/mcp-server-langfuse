@@ -1,8 +1,7 @@
 # Built-in Langfuse MCP server vs. this server
 
-Last verified: 2026-12-18 against https://mcp.reference.langfuse.com and
-https://langfuse.com/docs/api-and-data-platform/features/mcp-server, and against
-`src/server.ts` in this repository (30 tools).
+Built-in server last verified 2026-12-18 against https://mcp.reference.langfuse.com and
+https://langfuse.com/docs/api-and-data-platform/features/mcp-server, This server: version 3.0.0, `src/tools/catalog.ts` (34 tools).
 
 ## One-paragraph answer
 
@@ -23,10 +22,10 @@ analysis and guidance.
 | Dimension | Built-in Langfuse MCP (`/api/public/mcp`) | This server (`@davejroy/mcp-server-langfuse`) |
 | --- | --- | --- |
 | Where it runs | Inside the Langfuse web container. Nothing to deploy. | Your laptop (`stdio`) or your own container/VPS (Streamable HTTP). |
-| Transports | Streamable HTTP only. | `stdio` and stateless Streamable HTTP. |
+| Transports | Streamable HTTP only. | `stdio` and Streamable HTTP (stateless or stateful). |
 | Authentication | `Authorization: Bearer <sk-lf-...>` (a Langfuse project or org secret key). Access scope = the key's permissions. | Your own `MCP_AUTH_TOKEN` (timing-safe compare) or OAuth 2.1 JWT verified against a JWKS (`MCP_OAUTH_ISSUER`, audience and `nbf` checked). The Langfuse key never leaves the server. Refuses to start on HTTP without auth. |
-| Tool surface | ~113 tools in 18 toolsets: prompts, skills, observations, annotation queues, comments, datasets, scores, metrics, models, LLM connections, media, evaluators, evaluation rules, dashboards and widgets, experiments, alerts, topics, platform. | 30 tools: 25 read, 5 write. Prompt lifecycle, bounded trace/observation reads, sessions, daily metrics, scores, datasets, AI Gateway check, Langfuse health audit, and 5 agent-governance analyses. Plus MCP resources (`langfuse://...`) and native `prompts/list` and `prompts/get`. |
-| Writes | Read and write by default. Restrict with API key permissions. `?toolsets=` only filters the list, it is not a security boundary. | Writes are a separate class: `MCP_READ_ONLY` removes them, `MCP_ENABLED_TOOLS` allow-lists tools, `MCP_PROTECTED_LABELS` and `MCP_ALLOW_PRODUCTION_WRITES` guard promotions, `MCP_REQUIRE_WRITE_APPROVAL` demands a single-use HMAC token minted by a human out of band. |
+| Tool surface | ~113 tools in 18 toolsets: prompts, skills, observations, annotation queues, comments, datasets, scores, metrics, models, LLM connections, media, evaluators, evaluation rules, dashboards and widgets, experiments, alerts, topics, platform. | 34 tools: 27 read, 7 write. Prompt lifecycle, bounded trace/observation reads, sessions, daily metrics, scores, datasets, AI Gateway check, Langfuse health audit, and 5 agent-governance analyses. Plus MCP resources (`langfuse://...`) and native `prompts/list` and `prompts/get`. |
+| Writes | Read and write by default. Restrict with API key permissions. `?toolsets=` only filters the list, it is not a security boundary. | Writes are a separate class: `MCP_READ_ONLY` removes them, `MCP_ENABLED_TOOLS` allow-lists tools, `MCP_PROTECTED_LABELS` and `MCP_ALLOW_PRODUCTION_WRITES` guard promotions, `MCP_REQUIRE_WRITE_APPROVAL` demands a person's approval, in chat (MCP elicitation) or with a single-use HMAC token minted out of band. |
 | Audit trail | Langfuse's own server logs. | SHA-512 hash-chained audit log (`MCP_AUDIT_LOG_PATH`), optional per-entry HMAC and signed webhook deliveries, actor recorded per entry. |
 | Network hardening | `LANGFUSE_MCP_ALLOWED_HOSTS` on the Langfuse server. | Host and Origin allow-lists (DNS-rebinding and CSRF defence), strict `Content-Type`, body/depth/key/batch limits, per-tool timeouts with upstream cancellation, rate limiting, circuit breaker, session caps, `/health` and `/ready`. |
 | Untrusted content | Returns Langfuse data as is. | Wraps Langfuse-sourced text in `<untrusted-langfuse-data>` markers, redacts secrets, caps response size. |
@@ -43,8 +42,8 @@ analysis and guidance.
 Do not look for these here. Use the built-in server for them.
 
 - Evaluators, evaluation rules, default evaluation model, batch evaluation runs.
-- Annotation queues, items and assignments.
-- Comments.
+- Managing annotation queues and assignments (this server lists queues and adds items).
+- Reading comments (this server only adds them).
 - Dashboards, widgets, chart rendering (MCP Apps).
 - Model definitions and LLM connections.
 - Alerts, topics, media assets, external media storage.

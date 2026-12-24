@@ -18,7 +18,7 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund && npm cache clean -
 
 # ---- runtime ----
 FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
-ARG VERSION=2.3.0
+ARG VERSION=3.0.0
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="mcp-server-langfuse" \
       org.opencontainers.image.description="Hardened MCP server for Langfuse prompt management, observability and evaluation" \

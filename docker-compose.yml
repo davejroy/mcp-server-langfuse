@@ -25,6 +25,16 @@ services:
       MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
       MCP_TOOL_TIMEOUT_MS: ${MCP_TOOL_TIMEOUT_MS:-60000}
       MCP_UPSTREAM_TIMEOUT_MS: ${MCP_UPSTREAM_TIMEOUT_MS:-30000}
+      # Session mode: "stateful" lets clients show in-chat approval forms.
+      MCP_HTTP_SESSION_MODE: ${MCP_HTTP_SESSION_MODE:-stateless}
+      MCP_TOOLSETS: ${MCP_TOOLSETS:-}
+      MCP_READ_ONLY: ${MCP_READ_ONLY:-false}
+      MCP_OUTBOUND_ALLOWED_HOSTS: ${MCP_OUTBOUND_ALLOWED_HOSTS:-}
+      MCP_TRUSTED_PROXIES: ${MCP_TRUSTED_PROXIES:-}
+      # Human approval of writes (docs/SECURITY-GUARDRAILS.md)
+      MCP_REQUIRE_WRITE_APPROVAL: ${MCP_REQUIRE_WRITE_APPROVAL:-false}
+      MCP_APPROVAL_MODE: ${MCP_APPROVAL_MODE:-auto}
+      MCP_APPROVAL_SECRET: ${MCP_APPROVAL_SECRET:-}
     read_only: true
     tmpfs:
       - /tmp:size=16m,noexec,nosuid

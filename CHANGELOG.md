@@ -6,7 +6,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-24
+
+See [`MIGRATION.md`](MIGRATION.md) for upgrade steps.
+
+### BREAKING CHANGES
+- **Langfuse SDK replaced.** `langfuse` 3.x is gone; the server uses `@langfuse/client` 6.2.0 for types and prompt compilation. Its HTTP layer cannot take a custom `fetch`, so requests go through a small REST client (`src/langfuse-api.ts`) on `boundedFetch`, which keeps the timeout, cancellation, size cap and concurrency limits on every call. Langfuse v3 servers stay supported.
+- **Protected labels ask for approval** instead of being refused. `MCP_ALLOW_PRODUCTION_WRITES=true` still skips the question.
+- **`create-prompt` approval target** includes protected labels: `project:name->production`. A token for `project:name` no longer covers making the version live.
+- **OAuth tokens need `mcp:read` or `mcp:write`** (`403 insufficient_scope` otherwise; `MCP_OAUTH_REQUIRE_SCOPES=false` to disable). OAuth without a JWKS URI or a verifying proxy refuses to start.
+- **Outbound allowlist.** Requests go only to configured hosts plus `MCP_OUTBOUND_ALLOWED_HOSTS`, and redirects are not followed.
+- `MCP_APPROVAL_SECRET` must be at least 32 characters whenever it is set.
+
 ### Added
+- **In-chat approval** through MCP elicitation (`src/hitl.ts`), next to the out-of-band tokens from 2.3. The person ticks approve and types the target name. Works over `stdio` and stateful HTTP. `MCP_APPROVAL_MODE=token` turns it off. Every decision is audited as `approval:<tool>:<outcome>`.
+- **New tools:** `list-annotation-queues`, `add-to-annotation-queue`, `add-comment`, `verify-audit-chain` (34 in all).
+- **Native Skills API** for `list-skills` and `get-skill`, falling back to prompts tagged `skill`.
+- **Toolsets:** `MCP_TOOLSETS` picks from `platform`, `prompts`, `skills`, `observability`, `evaluation`, `datasets`, `governance`.
+- **`structuredContent`** on object results (`MCP_STRUCTURED_OUTPUT`), redacted like the text and carrying the untrusted-data notice.
+- **OAuth:** `mcp:read` callers get a read-only tool list and cannot reuse a write session; `MCP_OAUTH_ALLOWED_ALGS`; key curve and use checks; one early JWKS refresh a minute for an unknown `kid`.
+- `MCP_TRUSTED_PROXIES`: right-most untrusted `X-Forwarded-For` hop behind listed proxies.
+- `mcp-server-langfuse verify-audit <file>` and `--version`.
+- Posture checks for scopes, outbound allowlist and protected labels; audit webhook failures are counted.
+
+### Changed
+- `server.ts` is split into seven toolset modules under `src/tools/`. `src/tools/catalog.ts` is the single source for titles and annotations, and startup fails if a tool is missing from it or a write tool has no approval spec.
+- The prompt cache is per project, capped at 500 entries, and cleared for a prompt when this server writes to it.
+- `run-dataset-experiment` on Langfuse v3 creates each trace synchronously and reports refused ones.
+- `@modelcontextprotocol/sdk` 1.32.3, TypeScript 7.1.2.
+
+### Fixed
+- A score or trace that Langfuse refused inside a `2xx` reply was reported as success.
+- Malformed prompt or dataset names no longer count towards the circuit breaker.
+
+### Documentation and project (previously unreleased)
 - `docs/COMPARISON.md`: factual side-by-side of Langfuse's built-in MCP server (`/api/public/mcp`, about 113 tools) and this server, with what each does that the other does not and how to run both in one client.
 - `docs/LANGFUSE-ADOPTION-GUIDE.md`: profile-based (solo, team, governed) "now / later / skip" checklist across eight Langfuse capability areas.
 - `docs/specs/adoption-advisor/`: SPEC and tickets for the read-only `audit-langfuse-adoption` tool, `langfuse-adoption-plan` prompt and `langfuse://adoption/guide` resource. Not implemented yet.

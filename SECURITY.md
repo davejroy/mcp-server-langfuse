@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Only the latest released minor version (currently 2.3.x) receives security fixes.
+Only the latest released minor version (currently 3.0.x) receives security fixes.
 
 ## Reporting a vulnerability
 
@@ -18,7 +18,8 @@ Out of scope: Langfuse itself, the Langfuse AI Gateway, your reverse proxy or TL
 
 ## Hardening defaults worth knowing
 
-- Streamable HTTP refuses to start on a non-loopback host unless `MCP_AUTH_TOKEN` or `MCP_OAUTH_ISSUER` is set. Override only for trusted networks with `MCP_ALLOW_UNAUTHENTICATED_HTTP=true`.
+- Streamable HTTP refuses to start on any host unless `MCP_AUTH_TOKEN` or `MCP_OAUTH_ISSUER` is set. Override only behind a proxy that enforces auth, with `MCP_ALLOW_UNAUTHENTICATED=true`.
 - Host and Origin header checks (DNS rebinding protection) are on when bound to loopback or when `MCP_ALLOWED_HOSTS` / `MCP_ALLOWED_ORIGINS` are set.
-- Write tools are removed entirely with `MCP_READ_ONLY=true`. Writes to the `production` label are blocked unless `MCP_ALLOW_PRODUCTION_WRITES=true`.
+- Write tools are removed entirely with `MCP_READ_ONLY=true`. Assigning the `production` label needs a person's approval unless `MCP_ALLOW_PRODUCTION_WRITES=true`.
+- Outbound requests go only to hosts in the server's own configuration, and redirects are not followed.
 - Secrets matching common key formats are redacted from tool output and errors by default.
