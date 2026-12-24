@@ -597,6 +597,7 @@ export class GovernanceAuditLogger {
 
 export interface ObservationLike {
   id?: string;
+  traceId?: string | null;
   name?: string | null;
   type?: string | null;
   level?: string | null;
@@ -611,67 +612,99 @@ export interface ObservationLike {
   metadata?: unknown;
 }
 
-export function analyzeAgentAnomalies(observations: ObservationLike[]): {
-  totalObservations: number;
-  errorCount: number;
-  repeatedCallLoops: Array<{ name: string; consecutiveCount: number }>;
-  contextBlowupRatio: number | null;
-  findings: string[];
-} {
+export interface RepeatedCallLoop {
+  traceId?: string;
+  name: string;
+  consecutiveCount: number;
+}
+
+/** Repeated-call streaks and input growth within one trace, in time order. */
+function analyzeTraceSteps(
+  traceId: string | undefined,
+  observations: ObservationLike[]
+): { loops: RepeatedCallLoop[]; inputGrowth: number | null } {
   const sorted = [...observations].sort((a, b) =>
     String(a.startTime ?? "").localeCompare(String(b.startTime ?? ""))
   );
-
-  let errorCount = 0;
-  const repeatedCallLoops: Array<{ name: string; consecutiveCount: number }> = [];
+  const loops: RepeatedCallLoop[] = [];
+  const inputTokens: number[] = [];
   let prevName = "";
   let streak = 0;
-  const inputTokensSeries: number[] = [];
+  const endStreak = () => {
+    if (streak >= 3) {
+      loops.push({ ...(traceId ? { traceId } : {}), name: prevName, consecutiveCount: streak });
+    }
+  };
 
   for (const obs of sorted) {
-    if (obs.level === "ERROR") errorCount++;
     const name = obs.name ?? obs.type ?? "unnamed";
     if (name === prevName) {
       streak++;
     } else {
-      if (streak >= 3) {
-        repeatedCallLoops.push({ name: prevName, consecutiveCount: streak });
-      }
+      endStreak();
       prevName = name;
       streak = 1;
     }
-    const inTokens =
-      obs.usage?.input ??
-      (obs.usageDetails ? obs.usageDetails.input : undefined);
-    if (typeof inTokens === "number" && inTokens > 0) {
-      inputTokensSeries.push(inTokens);
-    }
+    const tokens = obs.usage?.input ?? obs.usageDetails?.input;
+    if (typeof tokens === "number" && tokens > 0) inputTokens.push(tokens);
   }
-  if (streak >= 3) {
-    repeatedCallLoops.push({ name: prevName, consecutiveCount: streak });
+  endStreak();
+
+  const inputGrowth =
+    inputTokens.length >= 2
+      ? Number((inputTokens[inputTokens.length - 1] / Math.max(1, inputTokens[0])).toFixed(2))
+      : null;
+  return { loops, inputGrowth };
+}
+
+/**
+ * Loops and context growth are judged within each trace: a time window mixes
+ * unrelated requests that often share observation names. Observations without
+ * a trace ID are treated as one trace. `contextBlowupRatio` is the largest
+ * growth found in any trace.
+ */
+export function analyzeAgentAnomalies(observations: ObservationLike[]): {
+  totalObservations: number;
+  tracesAnalyzed: number;
+  errorCount: number;
+  repeatedCallLoops: RepeatedCallLoop[];
+  contextBlowupRatio: number | null;
+  findings: string[];
+} {
+  const byTrace = new Map<string | undefined, ObservationLike[]>();
+  for (const obs of observations) {
+    const key = obs.traceId ?? undefined;
+    const group = byTrace.get(key);
+    if (group) group.push(obs);
+    else byTrace.set(key, [obs]);
   }
 
-  const contextBlowupRatio =
-    inputTokensSeries.length >= 2
-      ? Number(
-          (
-            inputTokensSeries[inputTokensSeries.length - 1] /
-            Math.max(1, inputTokensSeries[0])
-          ).toFixed(2)
-        )
-      : null;
+  const errorCount = observations.filter((o) => o.level === "ERROR").length;
+  const repeatedCallLoops: RepeatedCallLoop[] = [];
+  let contextBlowupRatio: number | null = null;
+  let blowupTraceId: string | undefined;
+  for (const [traceId, group] of byTrace) {
+    const { loops, inputGrowth } = analyzeTraceSteps(traceId, group);
+    repeatedCallLoops.push(...loops);
+    if (inputGrowth !== null && (contextBlowupRatio === null || inputGrowth > contextBlowupRatio)) {
+      contextBlowupRatio = inputGrowth;
+      blowupTraceId = traceId;
+    }
+  }
 
   const findings: string[] = [];
   if (repeatedCallLoops.length > 0) {
     findings.push(
       `Detected ${repeatedCallLoops.length} repetitive call loop(s): ${repeatedCallLoops
-        .map((l) => `${l.name} (${l.consecutiveCount}x)`)
+        .map((l) => `${l.name} (${l.consecutiveCount}x${l.traceId ? ` in trace ${l.traceId}` : ""})`)
         .join(", ")}.`
     );
   }
   if (contextBlowupRatio !== null && contextBlowupRatio >= 4) {
     findings.push(
-      `Input token context grew ${contextBlowupRatio}x from first to last generation; consider summarizing tool outputs between steps.`
+      `Input token context grew ${contextBlowupRatio}x from first to last generation${
+        blowupTraceId ? ` in trace ${blowupTraceId}` : ""
+      }; consider summarizing tool outputs between steps.`
     );
   }
   if (observations.length > 0 && errorCount / observations.length >= 0.25) {
@@ -685,6 +718,7 @@ export function analyzeAgentAnomalies(observations: ObservationLike[]): {
 
   return {
     totalObservations: observations.length,
+    tracesAnalyzed: byTrace.size,
     errorCount,
     repeatedCallLoops,
     contextBlowupRatio,

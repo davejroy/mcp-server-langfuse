@@ -208,6 +208,28 @@ describe("v2.2 Agentic Governance & CNSA 2.0 Crypto Controls", () => {
     assert.equal(mgr.consume(second.approvalToken, "promote-prompt-label", "triage:v2->production"), false);
   });
 
+
+  it("analyzes each trace on its own, so unrelated requests are not a loop", () => {
+    const gen = (traceId: string, second: number, input: number) => ({
+      traceId,
+      name: "chat",
+      type: "GENERATION",
+      startTime: `2026-12-24T00:00:0${second}.000Z`,
+      usage: { input },
+    });
+    const separate = analyzeAgentAnomalies([gen("a", 1, 100), gen("b", 2, 900), gen("c", 3, 5000)]);
+    assert.deepEqual(separate.repeatedCallLoops, []);
+    assert.equal(separate.contextBlowupRatio, null);
+    assert.equal(separate.tracesAnalyzed, 3);
+
+    // Interleaved traces: the real loop in "a" is still found, and named.
+    const mixed = analyzeAgentAnomalies([
+      gen("a", 1, 100), gen("b", 2, 50), gen("a", 3, 200), gen("b", 4, 50), gen("a", 5, 500),
+    ]);
+    assert.deepEqual(mixed.repeatedCallLoops, [{ traceId: "a", name: "chat", consecutiveCount: 3 }]);
+    assert.equal(mixed.contextBlowupRatio, 5);
+  });
+
   it("detects runaway tool-call loops and context blowup", () => {
     const res = analyzeAgentAnomalies([
       { name: "search_siem", startTime: "2026-12-10T01:00:00Z", usage: { input: 500 } },

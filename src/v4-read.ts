@@ -279,6 +279,7 @@ export function normalizeObservation(row: ObservationRow): ObservationLike {
   const total = row.totalUsage ?? legacyUsage?.total ?? details?.total ?? null;
   return {
     id: row.id,
+    traceId: row.traceId ?? null,
     name: row.name ?? null,
     type: row.type ?? null,
     level: row.level ?? null,

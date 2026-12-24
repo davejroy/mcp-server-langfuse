@@ -21,6 +21,14 @@ export interface SelfTracerOptions {
   transport: string;
 }
 
+/** The message of a returned MCP tool error, or undefined for a successful result. */
+function returnedToolError(result: unknown): string | undefined {
+  const r = result as { isError?: unknown; content?: Array<{ text?: unknown }> } | null | undefined;
+  if (r?.isError !== true) return undefined;
+  const text = r.content?.[0]?.text;
+  return typeof text === "string" ? text : "Tool returned an error";
+}
+
 export class SelfTracer {
   private readonly authHeader: string;
   private readonly otlpEndpoint: string;
@@ -49,7 +57,14 @@ export class SelfTracer {
     let errorMessage: string | undefined;
 
     try {
-      return await fn();
+      const result = await fn();
+      // Handlers report upstream failures by returning `isError`, not by throwing.
+      const failure = returnedToolError(result);
+      if (failure !== undefined) {
+        statusCode = 2;
+        errorMessage = redactSecrets(failure).slice(0, 1000);
+      }
+      return result;
     } catch (err) {
       statusCode = 2;
       errorMessage = redactSecrets(

@@ -14,7 +14,7 @@ import { show } from "../hitl.js";
 import { compileChat } from "../langfuse-client.js";
 import { INPUT_LIMITS, safeJson, safeRecord, timestamp } from "../schemas.js";
 import { redactSecrets } from "../security.js";
-import { errorResult, mapWithConcurrency, okResult, resolveTimeRange } from "../utils.js";
+import { describeErrorSync, errorResult, mapWithConcurrency, okResult, resolveTimeRange } from "../utils.js";
 import { fetchExperiments, fetchTrace, datasetItemFromTrace } from "../v4-read.js";
 import { SERVER_NAME } from "../version.js";
 import { TRACE_LOOKBACK_HOURS, type ToolContext } from "./context.js";
@@ -223,75 +223,77 @@ export function registerDatasetsTools(t: ToolContext): void {
                 ? compileChat(prompt as ChatPromptClient, vars)
                 : [{ role: "user", content: (prompt as TextPromptClient).compile(vars) }];
 
-            const gwRes = await boundedFetch(
-              `${config.aiGatewayPublicUrl}/openai/v1/chat/completions`,
-              {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  Authorization: `Bearer ${config.aiGatewayKey}`,
-                },
-                body: JSON.stringify({
-                  model: args.model,
-                  messages,
-                }),
-              }
-            );
-
-            const latencyMs = Date.now() - startedAt;
-            if (!gwRes.ok) {
-              return {
-                datasetItemId: item.id,
-                status: "error",
-                latencyMs,
-                error: `HTTP ${gwRes.status}: ${redactSecrets((await gwRes.text()).slice(0, 500))}`,
-              };
-            }
-
-            const completion = (await gwRes.json()) as {
-              choices?: Array<{ message?: { content?: string } }>;
-              usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
-            };
-            const output = completion.choices?.[0]?.message?.content ?? "";
-            return {
-              datasetItemId: item.id,
-              status: "ok",
-              latencyMs,
-              outputPreview: output.slice(0, 240),
-              _result: {
-                datasetItemId: item.id,
-                input: item.input,
-                expectedOutput: item.expectedOutput ?? undefined,
-                output,
-                model: args.model,
-                messages,
-                startTimeMs: startedAt,
-                endTimeMs: startedAt + latencyMs,
-                usage: {
+            // A failed call is an experiment result too: it is recorded with its
+            // error instead of being dropped or aborting the other items.
+            let output: string | undefined;
+            let error: string | undefined;
+            let usage: ExperimentItemResult["usage"];
+            try {
+              const gwRes = await boundedFetch(
+                `${config.aiGatewayPublicUrl}/openai/v1/chat/completions`,
+                {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${config.aiGatewayKey}`,
+                  },
+                  body: JSON.stringify({
+                    model: args.model,
+                    messages,
+                  }),
+                }
+              );
+              if (gwRes.ok) {
+                const completion = (await gwRes.json()) as {
+                  choices?: Array<{ message?: { content?: string } }>;
+                  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+                };
+                output = completion.choices?.[0]?.message?.content ?? "";
+                usage = {
                   promptTokens: completion.usage?.prompt_tokens,
                   completionTokens: completion.usage?.completion_tokens,
                   totalTokens: completion.usage?.total_tokens,
-                },
-              } as ExperimentItemResult,
+                };
+              } else {
+                error = `HTTP ${gwRes.status}: ${redactSecrets((await gwRes.text()).slice(0, 500))}`;
+              }
+            } catch (e) {
+              error = `Gateway call failed: ${redactSecrets(describeErrorSync(e)).slice(0, 500)}`;
+            }
+
+            const record: ExperimentItemResult = {
+              datasetItemId: item.id,
+              input: item.input,
+              expectedOutput: item.expectedOutput ?? undefined,
+              output,
+              error,
+              model: args.model,
+              messages,
+              startTimeMs: startedAt,
+              endTimeMs: Date.now(),
+              usage,
             };
+            return record;
           }
         );
 
-        const okItems = results
-          .map((r) => (r as { _result?: ExperimentItemResult })._result)
-          .filter((r): r is ExperimentItemResult => r !== undefined);
         const promptMeta = { promptName: prompt.name, promptVersion: prompt.version, model: args.model };
-        let ingestion: Record<string, unknown> = { mode: "none", reason: "no successful items" };
+        let ingestion: Record<string, unknown> = { mode: "none", reason: "no dataset items" };
         const traceIdByItem = new Map<string, string>();
 
         // Legacy path (Langfuse v3): trace via ingestion API + POST /dataset-run-items.
         const legacyLink = async () => {
-          for (const r of okItems) {
+          for (const r of results) {
             const traceId = await ctx.breaker.execute(() => ctx.api.createTrace({
               name: `experiment:${args.runName}`,
               input: r.input,
               output: r.output,
-              metadata: { datasetName: args.datasetName, datasetItemId: r.datasetItemId, ...promptMeta },
+              metadata: {
+                datasetName: args.datasetName,
+                datasetItemId: r.datasetItemId,
+                ...promptMeta,
+                ...(r.error ? { error: r.error } : {}),
+              },
             }));
             await ctx.breaker.execute(() =>
               ctx.api.datasetRunItemsCreate({
@@ -306,7 +308,7 @@ export function registerDatasetsTools(t: ToolContext): void {
           return { mode: "v1-dataset-run-items", runName: args.runName };
         };
 
-        if (okItems.length > 0) {
+        if (results.length > 0) {
           if (config.apiVersion === "v1") {
             ingestion = await legacyLink();
           } else {
@@ -323,7 +325,7 @@ export function registerDatasetsTools(t: ToolContext): void {
                   metadata: { prompt_name: prompt.name, prompt_version: prompt.version, model: args.model },
                   environment: "experiment",
                 },
-                okItems,
+                results,
                 SERVER_NAME
               );
               await ctx.breaker.execute(() => postOtlpTraces(ctx, payload));
@@ -339,12 +341,6 @@ export function registerDatasetsTools(t: ToolContext): void {
             }
           }
         }
-        for (const r of results as Array<Record<string, unknown>>) {
-          delete r._result;
-          const tid = traceIdByItem.get(String(r.datasetItemId));
-          if (tid) r.traceId = tid;
-        }
-
         return okResult({
           project: ctx.name,
           datasetName: args.datasetName,
@@ -353,8 +349,15 @@ export function registerDatasetsTools(t: ToolContext): void {
           promptVersion: prompt.version,
           model: args.model,
           evaluatedItems: results.length,
+          failedItems: results.filter((r) => r.error !== undefined).length,
           ingestion,
-          results,
+          results: results.map((r) => ({
+            datasetItemId: r.datasetItemId,
+            status: r.error === undefined ? "ok" : "error",
+            latencyMs: r.endTimeMs - r.startTimeMs,
+            ...(r.error === undefined ? { outputPreview: (r.output as string).slice(0, 240) } : { error: r.error }),
+            traceId: traceIdByItem.get(r.datasetItemId),
+          })),
         });
       } catch (error) {
         return errorResult("Failed to run dataset experiment", error);

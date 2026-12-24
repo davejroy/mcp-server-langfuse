@@ -38,6 +38,9 @@ See [`MIGRATION.md`](MIGRATION.md) for upgrade steps.
 ### Fixed
 - A score or trace that Langfuse refused inside a `2xx` reply was reported as success.
 - Malformed prompt or dataset names no longer count towards the circuit breaker.
+- `run-dataset-experiment` records failed items with their error. They were dropped from the experiment, and one network error aborted the whole run. The result now has `failedItems`.
+- `detect-agent-anomalies` judges loops and context growth within each trace, so unrelated requests that share a name are no longer reported as a loop. Loops now name their trace.
+- Self-tracing exports a returned tool error as a failed span.
 
 ### Documentation and project (previously unreleased)
 - `docs/COMPARISON.md`: factual side-by-side of Langfuse's built-in MCP server (`/api/public/mcp`, about 113 tools) and this server, with what each does that the other does not and how to run both in one client.
