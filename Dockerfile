@@ -33,7 +33,10 @@ LABEL org.opencontainers.image.title="mcp-server-langfuse" \
 # shrink the attack surface (and their transitive CVEs). /data is the only
 # writable path the app uses (optional MCP_AUDIT_LOG_PATH); everything else
 # can run on a read-only root filesystem.
-RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+# The pinned base still ships busybox 1.38.0-r9 (CVE-2026-124747, wget heap
+# overflow; fixed in r12). Drop the upgrade once the base digest includes it.
+RUN apk upgrade --no-cache busybox busybox-binsh ssl_client \
+ && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
            /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
            /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-* \
  && mkdir -p /data && chown node:node /data

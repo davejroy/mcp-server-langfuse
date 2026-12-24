@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -256,7 +257,7 @@ describe("human approval of production changes", () => {
     }
   });
 
-  const SECRET = "test-approval-secret-0123456789-abcdef";
+  const SECRET = randomBytes(32).toString("hex"); // random per run, so secret scanners stay quiet
   const ok = { [PATCH]: { name: "greeter", version: 3, labels: ["production"] } };
 
   it("accepts an out-of-band token once, bound to version and labels, without a prompt", async () => {
