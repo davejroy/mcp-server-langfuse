@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "langfuse-local": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["./build/src/index.js"],
+      "env": {
+        "LANGFUSE_PUBLIC_KEY": "${LANGFUSE_PUBLIC_KEY}",
+        "LANGFUSE_SECRET_KEY": "${LANGFUSE_SECRET_KEY}",
+        "LANGFUSE_BASEURL": "${LANGFUSE_BASEURL}",
+        "LANGFUSE_AI_GATEWAY_PUBLIC_URL": "${LANGFUSE_AI_GATEWAY_PUBLIC_URL}",
+        "LANGFUSE_DEFAULT_LABEL": "production",
+        "MCP_TRANSPORT": "stdio"
+      }
+    },
+    "langfuse-remote": {
+      "type": "http",
+      "url": "https://mcp-langfuse.yourdomain.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_AUTH_TOKEN}"
+      }
+    }
+  }
+}
