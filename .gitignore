@@ -17,4 +17,7 @@ build/
 
 # OS files
 .DS_Store
-Thumbs.db lcov.info
+Thumbs.db
+
+# Coverage report
+lcov.info
