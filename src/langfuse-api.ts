@@ -189,6 +189,10 @@ export class LangfuseApi {
     return this.request("GET", "/api/public/score-configs", { query });
   }
 
+  scoreConfigsGetById(id: string): Res<Sdk["scoreConfigs"]["getById"]> {
+    return this.request("GET", `/api/public/score-configs/${seg(id)}`);
+  }
+
   // --- Skills, annotation queues, comments ----------------------------------
 
   skillsList(query: Req<Sdk["skills"]["list"]>): Res<Sdk["skills"]["list"]> {

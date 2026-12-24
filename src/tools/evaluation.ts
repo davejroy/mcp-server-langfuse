@@ -1,11 +1,50 @@
 /** Toolset: evaluation. */
 
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { show } from "../hitl.js";
 import { INPUT_LIMITS, timestamp } from "../schemas.js";
 import { errorResult, okResult, resolveTimeRange } from "../utils.js";
 import { fetchScores } from "../v4-read.js";
 import { type ToolContext } from "./context.js";
+
+/** The parts of a Langfuse score config that decide whether a value is valid. */
+interface ScoreRules {
+  dataType: string;
+  isArchived?: boolean;
+  minValue?: number | null;
+  maxValue?: number | null;
+  categories?: Array<{ label: string }> | null;
+}
+
+/** Why Langfuse would drop this score, or undefined when it is fine. */
+export function scoreProblem(
+  score: { value: number | string; dataType?: string },
+  config?: ScoreRules
+): string | undefined {
+  const { value } = score;
+  if (config?.isArchived) return "The score config is archived.";
+  if (config && score.dataType && score.dataType !== config.dataType) {
+    return `dataType is ${score.dataType}, but the score config is ${config.dataType}.`;
+  }
+  const dataType = score.dataType ?? config?.dataType;
+  if (dataType === "BOOLEAN" && value !== 0 && value !== 1) return "A BOOLEAN score must be the number 0 or 1.";
+  if (dataType === "NUMERIC" && typeof value !== "number") return "A NUMERIC score must be a number.";
+  if (dataType === "CATEGORICAL" && typeof value !== "string") return "A CATEGORICAL score must be a string.";
+  if (!config) return undefined;
+  if (typeof value === "number" && dataType === "NUMERIC") {
+    if (typeof config.maxValue === "number" && value > config.maxValue) {
+      return `${value} is above the score config's maximum of ${config.maxValue}.`;
+    }
+    if (typeof config.minValue === "number" && value < config.minValue) {
+      return `${value} is below the score config's minimum of ${config.minValue}.`;
+    }
+  }
+  if (dataType === "CATEGORICAL" && config.categories && !config.categories.some((c) => c.label === value)) {
+    return `The score config allows these categories: ${config.categories.map((c) => c.label).join(", ")}.`;
+  }
+  return undefined;
+}
 
 export function registerEvaluationTools(t: ToolContext): void {
   const { registry, registerTool } = t;
@@ -28,9 +67,19 @@ export function registerEvaluationTools(t: ToolContext): void {
     async (args) => {
       try {
         const ctx = registry.get(args.project);
+        // Langfuse validates scores after it has answered "Accepted" and drops
+        // the bad ones without a word, so the same rules are checked first.
+        const { configId } = args;
+        const scoreConfig = configId
+          ? await ctx.breaker.execute(() => ctx.api.scoreConfigsGetById(configId))
+          : undefined;
+        const problem = scoreProblem(args, scoreConfig);
+        if (problem) return errorResult("Score not written", problem);
+
+        const id = args.id ?? randomUUID();
         const res = await ctx.breaker.execute(() =>
           ctx.api.scoreCreate({
-            id: args.id,
+            id,
             traceId: args.traceId,
             observationId: args.observationId,
             name: args.name,
@@ -40,7 +89,13 @@ export function registerEvaluationTools(t: ToolContext): void {
             comment: args.comment,
           })
         );
-        return okResult(res);
+        return okResult({
+          project: ctx.name,
+          id,
+          status: "accepted",
+          note: "Langfuse stores scores asynchronously; list-scores shows it after a few seconds.",
+          response: res,
+        });
       } catch (error) {
         return errorResult("Failed to create score", error);
       }

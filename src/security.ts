@@ -82,23 +82,30 @@ export const FIELD_TRUNCATION_MARKER = "...[TRUNCATED_FIELD]";
 
 /**
  * Returns a copy of `value` in which every string longer than `maxChars` is
- * cut with a marker. Iterative (no recursion) and cycle-safe.
+ * cut with a marker. Iterative (no recursion). An object that contains itself
+ * becomes "[Circular]"; one that merely appears twice is copied both times.
  */
 export function truncateLongStrings(value: unknown, maxChars: number): unknown {
   const cut = (s: string) =>
     s.length > maxChars ? `${s.slice(0, maxChars)}${FIELD_TRUNCATION_MARKER}` : s;
   if (typeof value === "string") return cut(value);
   if (value === null || typeof value !== "object") return value;
-  const seen = new WeakSet<object>();
+  /** The objects between a value and the root. */
+  interface Path {
+    src: object;
+    parent: Path | undefined;
+  }
+  const isOnPath = (path: Path | undefined, target: object): boolean => {
+    for (let p = path; p; p = p.parent) if (p.src === target) return true;
+    return false;
+  };
   const rootOut: unknown = Array.isArray(value) ? [] : {};
-  const stack: Array<{ src: object; dst: Record<string, unknown> | unknown[] }> = [
-    { src: value as object, dst: rootOut as Record<string, unknown> },
+  const stack: Array<{ path: Path; dst: Record<string, unknown> | unknown[] }> = [
+    { path: { src: value, parent: undefined }, dst: rootOut as Record<string, unknown> },
   ];
   while (stack.length > 0) {
-    const { src, dst } = stack.pop()!;
-    if (seen.has(src)) continue;
-    seen.add(src);
-    for (const [k, raw] of Object.entries(src)) {
+    const { path, dst } = stack.pop()!;
+    for (const [k, raw] of Object.entries(path.src)) {
       const v =
         raw !== null && typeof raw === "object" && typeof (raw as { toJSON?: unknown }).toJSON === "function"
           ? (raw as { toJSON: () => unknown }).toJSON()
@@ -106,11 +113,11 @@ export function truncateLongStrings(value: unknown, maxChars: number): unknown {
       let out: unknown = v;
       if (typeof v === "string") out = cut(v);
       else if (v !== null && typeof v === "object") {
-        if (seen.has(v)) {
+        if (isOnPath(path, v)) {
           out = "[Circular]";
         } else {
           out = Array.isArray(v) ? [] : {};
-          stack.push({ src: v as object, dst: out as Record<string, unknown> });
+          stack.push({ path: { src: v, parent: path }, dst: out as Record<string, unknown> });
         }
       }
       if (Array.isArray(dst)) dst[Number(k)] = out;

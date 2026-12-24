@@ -6,7 +6,7 @@ import { describeError } from "../langfuse-client.js";
 import { INPUT_LIMITS } from "../schemas.js";
 import { isBlockedMetadataHost } from "../security.js";
 import { errorResult, okResult, resolveTimeRange } from "../utils.js";
-import { FIELDS, fetchObservationRows, fetchScores, type ObservationRow } from "../v4-read.js";
+import { FIELDS, fetchObservationRows, fetchScores, scoredTraceId, type ObservationRow } from "../v4-read.js";
 import { type ToolContext } from "./context.js";
 
 export function registerPlatformTools(t: ToolContext): void {
@@ -219,12 +219,7 @@ export function registerPlatformTools(t: ToolContext): void {
               ),
             { apiVersion: "v3", data: [] } as Awaited<ReturnType<typeof fetchScores>>
           );
-          const scoredIds = new Set(
-            scored.data.map((s) => {
-              const subject = s.subject as { traceId?: string } | undefined;
-              return subject?.traceId ?? (s.traceId as string | undefined);
-            })
-          );
+          const scoredIds = new Set(scored.data.map(scoredTraceId));
           tracesWithoutScores = sampledTraceIds.filter((id) => !scoredIds.has(id)).length;
         }
 

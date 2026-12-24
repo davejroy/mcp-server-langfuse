@@ -16,14 +16,16 @@
  * | GET /datasets/{n}/runs        | GET /v2/datasets/{n} + GET /experiments          |
  *
  * Every fetcher here goes through `registry.fetchWithFallback`, so
- * `MCP_API_VERSION=auto` keeps working against Langfuse v3 (v4 endpoint 404 ->
- * legacy SDK call) and `MCP_API_VERSION=v1` keeps calling the legacy SDK only.
+ * `LANGFUSE_API_VERSION=auto` keeps working against Langfuse v3 (v4 endpoint 404 ->
+ * legacy SDK call) and `LANGFUSE_API_VERSION=v1` keeps calling the legacy SDK only.
  *
  * The pure helpers (query builders, row normalizers, grouping) take no I/O and
  * are unit-tested directly.
  */
 
 import type { ObservationLike } from "./governance.js";
+import { redactSecrets } from "./security.js";
+import { describeErrorSync } from "./utils.js";
 import type {
   LangfuseProjectRegistry,
   ProjectContext,
@@ -697,41 +699,116 @@ export async function fetchSession(
   return { apiVersion: res.apiVersion, rows: res.data, truncated: !!res.cursor };
 }
 
+/** The trace a v3 score belongs to: a trace subject is its own ID, others name their trace. */
+export function scoredTraceId(score: Record<string, unknown>): string | undefined {
+  const subject = score.subject as { kind?: string; id?: string; traceId?: string } | undefined;
+  const id = subject?.traceId ?? (subject?.kind === "trace" ? subject.id : undefined) ?? score.traceId;
+  return typeof id === "string" ? id : undefined;
+}
+
+export interface Rollup {
+  observationCount: number;
+  errorCount: number;
+  totalCost: number;
+}
+
+const OBSERVATION_LEVELS = 4; // DEBUG, DEFAULT, WARNING, ERROR
+
 /**
- * Per-trace total cost for known trace IDs via Metrics API v2. Returns an
- * empty map when the metrics endpoint is unavailable (cost is best-effort).
+ * Totals over every observation of the given traces or sessions, from Metrics
+ * API v2. Lists read only root observations, whose own cost and level say
+ * nothing about their children. Never throws: `error` says why totals are missing.
  */
-export async function fetchTraceCosts(
+export async function fetchRollups(
   registry: Registry,
   ctx: ProjectContext,
-  traceIds: string[],
+  dimension: "traceId" | "sessionId",
+  ids: string[],
   range: TimeRange
-): Promise<Map<string, number>> {
-  const costs = new Map<string, number>();
-  if (traceIds.length === 0) return costs;
+): Promise<{ rollups: Map<string, Rollup>; error?: string }> {
+  const rollups = new Map<string, Rollup>();
+  if (ids.length === 0) return { rollups };
   const query = JSON.stringify({
     view: "observations",
-    dimensions: [{ field: "traceId" }],
-    metrics: [{ measure: "totalCost", aggregation: "sum" }],
-    filters: [{ column: "traceId", operator: "any of", value: traceIds, type: "stringOptions" }],
+    dimensions: [{ field: dimension }, { field: "level" }],
+    metrics: [
+      { measure: "count", aggregation: "count" },
+      { measure: "totalCost", aggregation: "sum" },
+    ],
+    filters: [{ column: dimension, operator: "any of", value: ids, type: "stringOptions" }],
+    // Langfuse refuses to group by an ID without a descending sort and a row limit.
+    orderBy: [{ field: "count_count", direction: "desc" }],
     fromTimestamp: range.fromTimestamp,
     toTimestamp: range.toTimestamp,
-    config: { row_limit: Math.min(traceIds.length, 1000) },
+    config: { row_limit: Math.min(ids.length * OBSERVATION_LEVELS, 1000) },
   });
   try {
     const res = await registry.fetchWithFallback<{ data?: Array<Record<string, unknown>> }>(
       ctx,
       `/api/public/v2/metrics?query=${encodeURIComponent(query)}`,
-      async () => ({ data: [] }),
+      () => Promise.reject(new Error("Metrics API v2 is not available")),
       "v2"
     );
     for (const row of res.data.data ?? []) {
-      if (typeof row.traceId === "string") costs.set(row.traceId, toNumber(row.sum_totalCost));
+      const id = row[dimension];
+      if (typeof id !== "string") continue;
+      const sum = rollups.get(id) ?? { observationCount: 0, errorCount: 0, totalCost: 0 };
+      const count = toNumber(row.count_count);
+      sum.observationCount += count;
+      if (row.level === "ERROR") sum.errorCount += count;
+      sum.totalCost = Number((sum.totalCost + toNumber(row.sum_totalCost)).toFixed(6));
+      rollups.set(id, sum);
     }
-  } catch {
-    // Cost enrichment is optional; listing must still succeed without it.
+    return { rollups };
+  } catch (error) {
+    return { rollups, error: redactSecrets(describeErrorSync(error)).slice(0, 300) };
   }
-  return costs;
+}
+
+const NO_TOTALS = { observationCount: null, errorCount: null, totalCost: null };
+
+/** Puts whole-trace (or whole-session) totals on list rows; null, never 0, when they are unknown. */
+export async function withRollups<T extends { id: string }>(
+  registry: Registry,
+  ctx: ProjectContext,
+  dimension: "traceId" | "sessionId",
+  rows: T[],
+  range: TimeRange
+) {
+  const { rollups, error } = await fetchRollups(registry, ctx, dimension, rows.map((r) => r.id), range);
+  return {
+    data: rows.map((r) => ({ ...r, ...(rollups.get(r.id) ?? NO_TOTALS) })),
+    ...(error ? { warning: `Counts and cost are unavailable: ${error}` } : {}),
+  };
+}
+
+/** Drops empty columns (null, "", {}) from a v2 row; most of its 48 columns are empty. */
+export function compactRow(row: ObservationRow): ObservationRow {
+  return Object.fromEntries(
+    Object.entries(row).filter(
+      ([, v]) =>
+        v !== null &&
+        v !== undefined &&
+        v !== "" &&
+        !(typeof v === "object" && Object.keys(v).length === 0)
+    )
+  );
+}
+
+/** Whether the server has the Experiments API (Langfuse v4). */
+export async function supportsExperiments(
+  registry: Registry,
+  ctx: ProjectContext,
+  datasetId: string
+): Promise<boolean> {
+  const q = new URLSearchParams({ datasetId, fromStartTime: new Date().toISOString(), limit: "1" });
+  const res = await registry.fetchWithFallback(
+    ctx,
+    `/api/public/experiments?${q.toString()}`,
+    async () => null,
+    "experiments"
+  );
+  return res.apiVersion !== "v1-fallback";
 }
 
 /**

@@ -62,7 +62,7 @@ PROJ_RES="$(curl -fsS --max-time 10 -X POST "${BASE_URL}/mcp" \
 echo "${PROJ_RES}" | grep -q 'profiles' || fail "list-projects failed: ${PROJ_RES:0:250}"
 pass "list-projects succeeded"
 
-step "5/5 Calling get-prompts (live Langfuse API & TLS check)"
+step "5/5 Calling get-prompts (live Langfuse API check)"
 PROMPTS_RES="$(curl -fsS --max-time 15 -X POST "${BASE_URL}/mcp" \
   "${AUTH_ARGS[@]}" \
   -H 'Content-Type: application/json' \
@@ -70,6 +70,6 @@ PROMPTS_RES="$(curl -fsS --max-time 15 -X POST "${BASE_URL}/mcp" \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get-prompts","arguments":{"limit":3}}}')"
 echo "${PROMPTS_RES}" | grep -q '"isError":true' && fail "get-prompts returned an error: ${PROMPTS_RES:0:300}"
 echo "${PROMPTS_RES}" | grep -q '"error":{' && fail "get-prompts returned JSON-RPC error: ${PROMPTS_RES:0:300}"
-pass "get-prompts connected to Langfuse over TLS"
+pass "get-prompts reached Langfuse"
 
 printf "\n${GREEN}All 5 startup checks passed!${NC}\n"

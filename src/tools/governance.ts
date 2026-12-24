@@ -155,7 +155,9 @@ export function registerGovernanceTools(t: ToolContext): void {
                 ((daily.data as unknown as { data?: Array<Record<string, unknown>> }).data ?? [])
               ).map((d) => d.cost);
         const totalCost = costs.reduce((a, b) => a + b, 0);
-        const avgDaily = costs.length > 0 ? totalCost / costs.length : 0;
+        // Divide by the window, not by the rows: a 7-day window touches 8 calendar
+        // days on v4, and v3 leaves out days without traffic.
+        const avgDaily = totalCost / args.lookbackDays;
         const projectedMonthly = Number((avgDaily * 30).toFixed(4));
         const maxDaily = costs.length > 0 ? Math.max(...costs) : 0;
         const spikeDetected = avgDaily > 0 && maxDaily > avgDaily * 2;
@@ -165,7 +167,8 @@ export function registerGovernanceTools(t: ToolContext): void {
         return okResult({
           project: ctx.name,
           apiVersion: daily.apiVersion,
-          daysSampled: costs.length,
+          lookbackDays: args.lookbackDays,
+          daysWithSpend: costs.filter((c) => c > 0).length,
           totalSpendUsd: Number(totalCost.toFixed(4)),
           avgDailySpendUsd: Number(avgDaily.toFixed(4)),
           projected30DaySpendUsd: projectedMonthly,
@@ -193,7 +196,7 @@ export function registerGovernanceTools(t: ToolContext): void {
         const ctx = registry.get(args.project);
         const range = resolveTimeRange(undefined, undefined, args.lookbackHours);
         // v4: scan input/output/statusMessage of every observation (not only the
-        // trace root) of the most recent `limit` traces. v3: legacy trace I/O.
+        // trace root) of the most recent `limit` traces. v3: legacy trace I/O plus observations.
         const res = await fetchObservationRows(
           registry,
           ctx,
@@ -208,15 +211,26 @@ export function registerGovernanceTools(t: ToolContext): void {
                 limit: args.limit,
                 page: 1,
               });
-              return {
-                data: legacy.data.map((t) => ({
-                  id: t.id,
-                  traceId: t.id,
-                  name: t.name,
-                  input: t.input,
-                  output: t.output,
-                })) as unknown as ObservationRow[],
-              };
+              const rows = legacy.data.map((t) => ({
+                id: t.id,
+                traceId: t.id,
+                name: t.name,
+                input: t.input,
+                output: t.output,
+              })) as unknown as ObservationRow[];
+              const wanted = new Set(rows.map((r) => r.traceId));
+              const maxPages = Math.min(Math.ceil((args.limit * 25) / 100), 5);
+              for (let page = 1; page <= maxPages; page++) {
+                const { data } = await ctx.api.observationsGetMany({
+                  fromStartTime: range.fromTimestamp,
+                  toStartTime: range.toTimestamp,
+                  limit: 100,
+                  page,
+                });
+                rows.push(...(data as unknown as ObservationRow[]).filter((o) => wanted.has(o.traceId)));
+                if (data.length < 100) break;
+              }
+              return { data: rows };
             },
           }
         );
@@ -283,6 +297,11 @@ export function registerGovernanceTools(t: ToolContext): void {
         );
         let handoffs: Array<Record<string, unknown>>;
         if (res.apiVersion === "v1-fallback" && "legacy" in res) {
+          // The v3 session object has no cost or latency; the trace list does.
+          const listed = await ctx.breaker.execute(() =>
+            ctx.api.traceList({ sessionId: args.sessionId, limit: 100, page: 1 })
+          );
+          const details = new Map(listed.data.map((t) => [t.id, t]));
           const traces = (res.legacy.traces ?? []) as Array<{
             id: string;
             name?: string | null;
@@ -299,6 +318,8 @@ export function registerGovernanceTools(t: ToolContext): void {
               timestamp: t.timestamp,
               userId: t.userId,
               tags: t.tags,
+              latencySeconds: details.get(t.id)?.latency ?? null,
+              totalCost: details.get(t.id)?.totalCost ?? null,
             }));
         } else {
           handoffs = buildHandoffTimeline("rows" in res ? res.rows : []);

@@ -12,6 +12,9 @@ import { INPUT_LIMITS } from "../schemas.js";
 import { errorResult, okResult } from "../utils.js";
 import type { ToolContext } from "./context.js";
 
+/** Names the Skills API accepts. It answers 400 to anything else, such as a prompt in a folder. */
+const NATIVE_SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
 /** Runs a native Skills API call; `null` when the server answers "no such thing". */
 async function tryNative<T>(fn: () => Promise<T>): Promise<T | null> {
   try {
@@ -111,15 +114,17 @@ export function registerSkillsTools(t: ToolContext): void {
       try {
         const ctx = registry.get(args.project);
         const label = args.version !== undefined ? undefined : args.label ?? config.defaultPromptLabel;
-        const native = await tryNative(() =>
-          ctx.breaker.execute(() =>
-            ctx.api.skillsGet(args.name, {
-              version: args.version,
-              label,
-              includeContent: args.includeContent,
-            })
-          )
-        );
+        const native = NATIVE_SKILL_NAME.test(args.name)
+          ? await tryNative(() =>
+              ctx.breaker.execute(() =>
+                ctx.api.skillsGet(args.name, {
+                  version: args.version,
+                  label,
+                  includeContent: args.includeContent,
+                })
+              )
+            )
+          : null;
         if (native) {
           return okResult({
             project: ctx.name,

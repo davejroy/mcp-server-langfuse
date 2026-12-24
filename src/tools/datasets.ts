@@ -15,7 +15,7 @@ import { compileChat } from "../langfuse-client.js";
 import { INPUT_LIMITS, safeJson, safeRecord, timestamp } from "../schemas.js";
 import { redactSecrets } from "../security.js";
 import { describeErrorSync, errorResult, mapWithConcurrency, okResult, resolveTimeRange } from "../utils.js";
-import { fetchExperiments, fetchTrace, datasetItemFromTrace } from "../v4-read.js";
+import { datasetItemFromTrace, fetchExperiments, fetchTrace, supportsExperiments } from "../v4-read.js";
 import { SERVER_NAME } from "../version.js";
 import { TRACE_LOOKBACK_HOURS, type ToolContext } from "./context.js";
 
@@ -281,6 +281,11 @@ export function registerDatasetsTools(t: ToolContext): void {
         let ingestion: Record<string, unknown> = { mode: "none", reason: "no dataset items" };
         const traceIdByItem = new Map<string, string>();
 
+        const linkRunItem = (datasetItemId: string, traceId: string) =>
+          ctx.breaker.execute(() =>
+            ctx.api.datasetRunItemsCreate({ runName: args.runName, datasetItemId, traceId, metadata: promptMeta })
+          );
+
         // Legacy path (Langfuse v3): trace via ingestion API + POST /dataset-run-items.
         const legacyLink = async () => {
           for (const r of results) {
@@ -295,14 +300,7 @@ export function registerDatasetsTools(t: ToolContext): void {
                 ...(r.error ? { error: r.error } : {}),
               },
             }));
-            await ctx.breaker.execute(() =>
-              ctx.api.datasetRunItemsCreate({
-                runName: args.runName,
-                datasetItemId: r.datasetItemId,
-                traceId,
-                metadata: promptMeta,
-              })
-            );
+            await linkRunItem(r.datasetItemId, traceId);
             traceIdByItem.set(r.datasetItemId, traceId);
           }
           return { mode: "v1-dataset-run-items", runName: args.runName };
@@ -330,7 +328,14 @@ export function registerDatasetsTools(t: ToolContext): void {
               );
               await ctx.breaker.execute(() => postOtlpTraces(ctx, payload));
               for (const t of traces) traceIdByItem.set(t.datasetItemId, t.traceId);
-              ingestion = { mode: "otel-experiment", experimentId, datasetId, environment: "experiment" };
+              if (await supportsExperiments(registry, ctx, datasetId)) {
+                ingestion = { mode: "otel-experiment", experimentId, datasetId, environment: "experiment" };
+              } else {
+                // Langfuse v3 takes the spans but ignores the experiment attributes,
+                // so the run exists only once its items are linked.
+                for (const t of traces) await linkRunItem(t.datasetItemId, t.traceId);
+                ingestion = { mode: "otel-dataset-run-items", runName: args.runName, datasetId };
+              }
             } catch (otelError) {
               const msg = otelError instanceof Error ? otelError.message : String(otelError);
               if (config.apiVersion === "auto" && /HTTP (404|405|501)/.test(msg)) {

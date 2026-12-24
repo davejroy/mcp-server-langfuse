@@ -730,6 +730,19 @@ export function analyzeAgentAnomalies(observations: ObservationLike[]): {
 // 4. Reasoning / Thinking-Token Forensics
 // ---------------------------------------------------------------------------
 
+/** Usage keys that count reasoning, e.g. `output_reasoning_tokens`, `reasoning`, `thoughts_token_count`. */
+const REASONING_KEY = /(?:^|[_.])(?:reasoning|thinking|thoughts?)(?:_tokens?)?(?:_count)?$/i;
+
+/** Reasoning tokens in a usage map. The same count can appear under two names, so they are not added up. */
+export function reasoningTokens(details: Record<string, unknown>): number {
+  let max = 0;
+  for (const [key, value] of Object.entries(details)) {
+    const n = Number(value);
+    if (REASONING_KEY.test(key) && Number.isFinite(n) && n > max) max = n;
+  }
+  return max;
+}
+
 export function analyzeReasoningEfficiency(observations: ObservationLike[]): {
   generationsAnalyzed: number;
   totalReasoningTokens: number;
@@ -745,14 +758,9 @@ export function analyzeReasoningEfficiency(observations: ObservationLike[]): {
     if (obs.type !== "GENERATION") continue;
     generationsAnalyzed++;
     const details = obs.usageDetails ?? {};
-    const reasoning =
-      details.reasoning ??
-      details.reasoning_tokens ??
-      details.thinking ??
-      details.output_reasoning ??
-      0;
-    const output = obs.usage?.output ?? details.output ?? 0;
-    totalReasoningTokens += Number(reasoning) || 0;
+    // `usage.output` on Langfuse v4 already includes the reasoning tokens.
+    const output = details.output ?? obs.usage?.output ?? 0;
+    totalReasoningTokens += reasoningTokens(details);
     totalOutputTokens += Number(output) || 0;
   }
 

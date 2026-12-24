@@ -32,11 +32,21 @@ See [`MIGRATION.md`](MIGRATION.md) for upgrade steps.
 ### Changed
 - `server.ts` is split into seven toolset modules under `src/tools/`. `src/tools/catalog.ts` is the single source for titles and annotations, and startup fails if a tool is missing from it or a write tool has no approval spec.
 - The prompt cache is per project, capped at 500 entries, and cleared for a prompt when this server writes to it.
+- `get-trace` and `list-observations` leave out empty columns.
 - `run-dataset-experiment` on Langfuse v3 creates each trace synchronously and reports refused ones.
 - `@modelcontextprotocol/sdk` 1.32.3, TypeScript 7.1.2.
 
 ### Fixed
 - A score or trace that Langfuse refused inside a `2xx` reply was reported as success.
+- Found by running every tool against real Langfuse 4.104.0 and 3.227.1 servers (`scripts/live-check.mjs`):
+  - A value that appeared twice in a result came back empty the second time, for example the tags in `get-trace`.
+  - `list-traces` always reported a cost of 0 on v4, and `list-traces` and `list-sessions` counted only root observations. Both now total every observation, and say `null` with a warning when the totals cannot be read.
+  - `audit-langfuse-health` reported every trace as unscored on v4.
+  - `create-score` said "Accepted" for scores Langfuse later dropped. The score config is checked first, and the score's `id` is returned.
+  - `analyze-reasoning-efficiency` missed `output_reasoning_tokens` and similar keys.
+  - `get-skill` failed for prompts whose names the Skills API does not accept, such as `team/greeting`.
+  - `forecast-spend-burn-rate` divided by calendar days touched, not by the window. `daysSampled` is now `lookbackDays` and `daysWithSpend`.
+  - On v3, `run-dataset-experiment` left no dataset run, `trace-agent-handoffs` had no cost or latency, and `scan-traces-for-policy-violations` read only trace input and output.
 - Malformed prompt or dataset names no longer count towards the circuit breaker.
 - `run-dataset-experiment` records failed items with their error. They were dropped from the experiment, and one network error aborted the whole run. The result now has `failedItems`.
 - `detect-agent-anomalies` judges loops and context growth within each trace, so unrelated requests that share a name are no longer reported as a loop. Loops now name their trace.
