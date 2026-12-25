@@ -1,7 +1,7 @@
 # Built-in Langfuse MCP server vs. this server
 
 Built-in server last verified 2026-12-18 against https://mcp.reference.langfuse.com and
-https://langfuse.com/docs/api-and-data-platform/features/mcp-server, This server: version 3.0.0, `src/tools/catalog.ts` (34 tools).
+https://langfuse.com/docs/api-and-data-platform/features/mcp-server, This server: version 3.0.0, `src/tools/catalog.ts` (36 tools).
 
 ## One-paragraph answer
 
@@ -31,7 +31,7 @@ analysis and guidance.
 | Untrusted content | Returns Langfuse data as is. | Wraps Langfuse-sourced text in `<untrusted-langfuse-data>` markers, redacts secrets, caps response size. |
 | Multi-project | One key = one project (org keys add `listProjects`). | Named project profiles (`LANGFUSE_PROJECTS_JSON`), `project` argument on every tool. |
 | Langfuse version coupling | Always matches the deployment it ships with. | Reads route through v4 APIs with v1 fallback (`LANGFUSE_API_VERSION`). Lags Langfuse by design. |
-| Analysis tools | Metrics query and schema tools; dashboards and widgets. | `detect-agent-anomalies`, `analyze-reasoning-efficiency`, `forecast-spend-burn-rate`, `scan-traces-for-policy-violations`, `trace-agent-handoffs`, `audit-evaluator-drift`, `diff-prompt-versions`, `audit-langfuse-health`, `audit-cnsa2-posture`. |
+| Analysis tools | Metrics query and schema tools; dashboards and widgets. | `detect-agent-anomalies`, `analyze-reasoning-efficiency`, `forecast-spend-burn-rate`, `get-usage-breakdown`, `audit-model-prices`, `scan-traces-for-policy-violations`, `trace-agent-handoffs`, `audit-evaluator-drift`, `diff-prompt-versions`, `audit-langfuse-health`, `audit-cnsa2-posture`. |
 | Self-hosted ops | None. | `check-ai-gateway` (TLS and model list of a self-hosted Langfuse AI Gateway), `audit-langfuse-health`. |
 | Guided adoption | None. A separate docs MCP server (`https://langfuse.com/api/mcp`) answers documentation questions. | Planned: the Langfuse Adoption Advisor (see `docs/specs/adoption-advisor/SPEC.md`). |
 | Setup help | Documentation. | `scripts/install.sh` guided installer, `scripts/smoke-test.sh`, client configs for Claude Desktop, Claude Code, Codex and ChatGPT. |

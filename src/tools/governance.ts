@@ -14,6 +14,15 @@ import { errorResult, okResult, resolveTimeRange } from "../utils.js";
 import {
   buildDailyMetricsQuery,
   buildHandoffTimeline,
+  buildUsageBreakdownQuery,
+  matchModelDefinition,
+  type ModelDefinition,
+  UNSET_KEY,
+  USAGE_DIMENSIONS,
+  type UsageDimension,
+  type UsageRow,
+  usageRowsFromDailyMetricsV1,
+  usageRowsFromMetricsV2,
   dailyCostsFromMetricsV2,
   FIELDS,
   fetchObservationRows,
@@ -116,6 +125,153 @@ export function registerGovernanceTools(t: ToolContext): void {
         });
       } catch (error) {
         return errorResult("Failed to analyze reasoning efficiency", error);
+      }
+    }
+  );
+
+  /** Usage rows for a window: v2 metrics on Langfuse v4, daily metrics per model on v3. */
+  async function usageRows(
+    project: string | undefined,
+    lookbackDays: number,
+    groupBy: UsageDimension,
+    filter: { tags?: string[]; environment?: string; tagPrefix?: string } = {}
+  ) {
+    const ctx = registry.get(project);
+    const range = resolveTimeRange(undefined, undefined, lookbackDays * 24);
+    const res = await registry.fetchV2WithFallback<unknown>(
+      ctx,
+      `/api/public/v2/metrics?query=${encodeURIComponent(
+        buildUsageBreakdownQuery({ range, groupBy, tags: filter.tags, environment: filter.environment })
+      )}`,
+      () => {
+        if (groupBy !== "model" || filter.environment) {
+          throw new Error(
+            'Grouping by anything but "model", and filtering by environment, need the Langfuse v4 Metrics API.'
+          );
+        }
+        return ctx.api.metricsDaily({
+          fromTimestamp: range.fromTimestamp,
+          toTimestamp: range.toTimestamp,
+          tags: filter.tags,
+          limit: Math.min(lookbackDays + 1, 100),
+          page: 1,
+        });
+      }
+    );
+    const data = (res.data as { data?: Array<Record<string, unknown>> }).data ?? [];
+    const rows: UsageRow[] =
+      res.apiVersion === "v1-fallback"
+        ? usageRowsFromDailyMetricsV1(data)
+        : usageRowsFromMetricsV2(data, groupBy, filter.tagPrefix);
+    return { ctx, range, apiVersion: res.apiVersion, rows };
+  }
+
+  registerTool(
+    "get-usage-breakdown",
+    "read",
+    "Break down LLM usage and cost for a time window by one dimension: model, tag, environment, trace name, observation name, user or release. Use it to see which client, team or app spends what, for example tags that start with \"client:\". On Langfuse v3 only groupBy \"model\" works.",
+    {
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      groupBy: z
+        .enum(Object.keys(USAGE_DIMENSIONS) as [UsageDimension, ...UsageDimension[]])
+        .default("model")
+        .describe("Dimension to group by. An observation with several tags counts under each of its tags."),
+      lookbackDays: z.coerce.number().int().min(1).max(90).default(7).describe("How many days back to look (1-90)."),
+      tags: z.array(z.string().max(200)).max(20).optional().describe("Only count observations whose trace has any of these tags."),
+      tagPrefix: z.string().max(100).optional().describe("With groupBy \"tag\": only report tags that start with this text, for example \"client:\"."),
+      environment: z.string().max(40).optional().describe("Only count observations from this Langfuse environment."),
+      limit: z.coerce.number().int().min(1).max(200).default(50).describe("Maximum rows to return, largest cost first (1-200)."),
+    },
+    async (args) => {
+      try {
+        const { ctx, range, apiVersion, rows } = await usageRows(args.project, args.lookbackDays, args.groupBy, {
+          tags: args.tags,
+          environment: args.environment,
+          tagPrefix: args.tagPrefix,
+        });
+        const shown = rows.slice(0, args.limit);
+        const sum = (pick: (r: UsageRow) => number) => rows.reduce((a, r) => a + pick(r), 0);
+        return okResult({
+          project: ctx.name,
+          apiVersion,
+          groupBy: args.groupBy,
+          from: range.fromTimestamp,
+          to: range.toTimestamp,
+          // Tag rows overlap when an observation has several tags, so they have no total.
+          totals:
+            args.groupBy === "tag"
+              ? null
+              : {
+                  observations: sum((r) => r.observations),
+                  totalTokens: sum((r) => r.totalTokens),
+                  costUsd: Number(sum((r) => r.costUsd).toFixed(6)),
+                },
+          rowCount: rows.length,
+          truncated: rows.length > shown.length,
+          rows: shown,
+        });
+      } catch (error) {
+        return errorResult("Failed to break down usage", error);
+      }
+    }
+  );
+
+  registerTool(
+    "audit-model-prices",
+    "read",
+    "Find models whose usage Langfuse is not pricing: models seen in recent traces with tokens but zero cost, split into those with no matching price definition and those that match one yet still cost nothing. Use it when cost dashboards look too low.",
+    {
+      project: z.string().max(INPUT_LIMITS.project).optional().describe("Langfuse project profile name (see list-projects). Omit for the default project."),
+      lookbackDays: z.coerce.number().int().min(1).max(90).default(7).describe("How many days back to look (1-90)."),
+    },
+    async (args) => {
+      try {
+        const { ctx, range, apiVersion, rows } = await usageRows(args.project, args.lookbackDays, "model");
+        const definitions: ModelDefinition[] = [];
+        let definitionsComplete = true;
+        for (let page = 1; ; page += 1) {
+          const res = await ctx.api.modelsList({ page, limit: 100 });
+          definitions.push(...(res.data ?? []));
+          if (page >= (res.meta?.totalPages ?? 1)) break;
+          if (page >= 20) {
+            definitionsComplete = false;
+            break;
+          }
+        }
+        const models = rows
+          .filter((r) => r.key !== UNSET_KEY)
+          .map((r) => {
+            const match = matchModelDefinition(r.key, definitions);
+            const unpriced = r.totalTokens > 0 && r.costUsd === 0;
+            const unpricedStatus = match ? "priced-but-zero-cost" : "no-price-definition";
+            return {
+              model: r.key,
+              observations: r.observations,
+              totalTokens: r.totalTokens,
+              costUsd: r.costUsd,
+              priceDefinition: match?.modelName ?? null,
+              status: unpriced ? unpricedStatus : "ok",
+            };
+          });
+        const flagged = models.filter((m) => m.status !== "ok");
+        return okResult({
+          project: ctx.name,
+          apiVersion,
+          from: range.fromTimestamp,
+          to: range.toTimestamp,
+          priceDefinitions: definitions.length,
+          definitionsComplete,
+          modelsSeen: models.length,
+          unpricedModels: flagged.length,
+          unpricedTokens: flagged.reduce((a, m) => a + m.totalTokens, 0),
+          hint:
+            flagged.length > 0
+              ? "Add a price definition for each no-price-definition model in Langfuse (Settings, Models). priced-but-zero-cost usually means the usage keys sent do not match the definition's price keys, or the cost was sent as 0."
+              : undefined,
+          models: [...flagged, ...models.filter((m) => m.status === "ok")],
+        });
+      } catch (error) {
+        return errorResult("Failed to audit model prices", error);
       }
     }
   );

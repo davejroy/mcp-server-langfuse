@@ -6,7 +6,7 @@ Most `stdio` users only need to rebuild. OAuth deployments and scripts that push
 
 1. `npm ci --ignore-scripts && npm run build`, or rebuild the Docker image. Node >= 22.20, unchanged.
 2. Langfuse v4 and v3 servers both keep working. Leave `LANGFUSE_API_VERSION=auto`.
-3. If your client validates tool lists, expect 34 tools (was 30). `MCP_TOOLSETS` and `MCP_ENABLED_TOOLS` narrow the list.
+3. If your client validates tool lists, expect 36 tools (was 30). `MCP_TOOLSETS` and `MCP_ENABLED_TOOLS` narrow the list.
 
 ## 2. Protected labels (`production` and others)
 

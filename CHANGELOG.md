@@ -20,7 +20,7 @@ See [`MIGRATION.md`](MIGRATION.md) for upgrade steps.
 
 ### Added
 - **In-chat approval** through MCP elicitation (`src/hitl.ts`), next to the out-of-band tokens from 2.3. The person ticks approve and types the target name. Works over `stdio` and stateful HTTP. `MCP_APPROVAL_MODE=token` turns it off. Every decision is audited as `approval:<tool>:<outcome>`.
-- **New tools:** `list-annotation-queues`, `add-to-annotation-queue`, `add-comment`, `verify-audit-chain` (34 in all).
+- **New tools:** `list-annotation-queues`, `add-to-annotation-queue`, `add-comment`, `verify-audit-chain`.
 - **Native Skills API** for `list-skills` and `get-skill`, falling back to prompts tagged `skill`.
 - **Toolsets:** `MCP_TOOLSETS` picks from `platform`, `prompts`, `skills`, `observability`, `evaluation`, `datasets`, `governance`.
 - **`structuredContent`** on object results (`MCP_STRUCTURED_OUTPUT`), redacted like the text and carrying the untrusted-data notice.
@@ -29,6 +29,7 @@ See [`MIGRATION.md`](MIGRATION.md) for upgrade steps.
 - `mcp-server-langfuse verify-audit <file>` and `--version`.
 - Posture checks for scopes, outbound allowlist and protected labels; audit webhook failures are counted.
 
+- **Tools:** `get-usage-breakdown` (tokens and cost by model, tag, environment, trace name, user or release) and `audit-model-prices` (models with usage that Langfuse is not pricing). 36 tools.
 - **CI gates:** every tool runs against real Langfuse v4 and v3 servers, plus minimum coverage, SonarQube's lint rules, property-based tests, tool-definition checks, a package install test and OpenSSF Scorecard minimums. Releases need all of them.
 - Every tool argument has a description. `server.json` and `glama.json` for the MCP Registry and Glama.
 

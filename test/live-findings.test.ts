@@ -223,6 +223,67 @@ describe("v4 rows", () => {
   });
 });
 
+describe("get-usage-breakdown", () => {
+  const rows = [
+    { tags: ["client:codex", "team:a"], count_count: 2, sum_totalCost: 0.5, sum_inputTokens: 100, sum_outputTokens: 20, sum_totalTokens: 120 },
+    { tags: ["client:codex"], count_count: 1, sum_totalCost: 0.25, sum_inputTokens: 10, sum_outputTokens: 5, sum_totalTokens: 15 },
+    { tags: [], count_count: 4, sum_totalCost: 0, sum_inputTokens: 1, sum_outputTokens: 1, sum_totalTokens: 2 },
+  ];
+
+  it("counts an observation under each of its tags and honours tagPrefix", async () => {
+    const { out, sent } = await callTool("get-usage-breakdown", { groupBy: "tag", tagPrefix: "client:" }, (r) =>
+      r.path === "/api/public/v2/metrics" ? [200, { data: rows }] : undefined
+    );
+    assert.deepEqual(out.rows, [
+      { key: "client:codex", observations: 3, inputTokens: 110, outputTokens: 25, totalTokens: 135, costUsd: 0.75 },
+    ]);
+    assert.equal(out.totals, null);
+    const query = JSON.parse(sent[0]!.query.get("query")!);
+    assert.deepEqual(query.dimensions, [{ field: "tags" }]);
+    assert.deepEqual(query.orderBy, [{ field: "sum_totalCost", direction: "desc" }]);
+  });
+
+  it("on Langfuse v3 groups by model from daily metrics and refuses other dimensions", async () => {
+    const v3 = (r: Sent): Reply | undefined =>
+      r.path === "/api/public/metrics/daily"
+        ? [200, { data: [{ usage: [{ model: "m1", inputUsage: 5, outputUsage: 1, totalUsage: 6, totalCost: 0.1, countObservations: 2 }] }] }]
+        : undefined;
+    const byModel = await callTool("get-usage-breakdown", {}, v3);
+    assert.equal(byModel.out.apiVersion, "v1-fallback");
+    assert.deepEqual(byModel.out.rows[0], { key: "m1", observations: 2, inputTokens: 5, outputTokens: 1, totalTokens: 6, costUsd: 0.1 });
+    const byTag = await callTool("get-usage-breakdown", { groupBy: "tag" }, v3);
+    assert.match(byTag.text, /v4 Metrics API/);
+  });
+});
+
+describe("audit-model-prices", () => {
+  it("separates models with no price definition from priced models that cost nothing", async () => {
+    const { out } = await callTool("audit-model-prices", {}, (r) => {
+      if (r.path === "/api/public/v2/metrics") {
+        return [200, { data: [
+          { providedModelName: "gpt-4o-mini", count_count: 3, sum_totalCost: 0.4, sum_totalTokens: 900 },
+          { providedModelName: "my-local-model", count_count: 2, sum_totalCost: 0, sum_totalTokens: 50 },
+          { providedModelName: "GPT-4O", count_count: 1, sum_totalCost: 0, sum_totalTokens: 10 },
+          { providedModelName: null, count_count: 9, sum_totalCost: 0, sum_totalTokens: 0 },
+        ] }];
+      }
+      if (r.path === "/api/public/models") {
+        return [200, { data: [
+          { modelName: "gpt-4o-mini", matchPattern: "(?i)^(gpt-4o-mini)$", isLangfuseManaged: true },
+          { modelName: "gpt-4o", matchPattern: "(?i)^(gpt-4o)$", isLangfuseManaged: true },
+          { modelName: "broken", matchPattern: "(?i)^(unclosed", isLangfuseManaged: false },
+        ], meta: { totalPages: 1 } }];
+      }
+    });
+    assert.equal(out.unpricedModels, 2);
+    assert.equal(out.unpricedTokens, 60);
+    assert.deepEqual(
+      out.models.map((m: { model: string; status: string }) => [m.model, m.status]),
+      [["my-local-model", "no-price-definition"], ["GPT-4O", "priced-but-zero-cost"], ["gpt-4o-mini", "ok"]]
+    );
+  });
+});
+
 describe("run-dataset-experiment", () => {
   it("sends a list input as JSON", async () => {
     const { sent } = await callTool(

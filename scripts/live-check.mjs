@@ -288,6 +288,8 @@ async function readChecks() {
   await call("detect-agent-anomalies");
   await call("analyze-reasoning-efficiency");
   await call("forecast-spend-burn-rate");
+  await call("get-usage-breakdown");
+  await call("audit-model-prices");
   await call("scan-traces-for-policy-violations");
   await call("audit-evaluator-drift");
 }
@@ -373,6 +375,17 @@ async function seededChecks() {
   check("analyze-reasoning-efficiency sees reasoning tokens", reasoning.totalReasoningTokens === 900 && reasoning.totalOutputTokens === 300, JSON.stringify(reasoning).slice(0, 500));
   const spend = await call("forecast-spend-burn-rate", { lookbackDays: 7, monthlyBudgetUsd: 0.01 });
   check("forecast-spend-burn-rate sums spend", spend.totalSpendUsd >= 0.9 && Math.abs(spend.avgDailySpendUsd * 7 - spend.totalSpendUsd) < 0.001 && spend.budgetAlert === true, JSON.stringify(spend).slice(0, 400));
+  const byModel = await call("get-usage-breakdown", { groupBy: "model" });
+  const mini = byModel.rows.find((r) => r.key === "gpt-4o-mini");
+  check("get-usage-breakdown sums tokens and cost per model", mini?.totalTokens >= 9450 && mini.inputTokens + mini.outputTokens === mini.totalTokens && mini.costUsd >= 0.8, JSON.stringify(byModel).slice(0, 500));
+  if (!v3) {
+    const byTag = await call("get-usage-breakdown", { groupBy: "tag", tagPrefix: "live-" });
+    check("get-usage-breakdown groups by tag", byTag.rows.length === 1 && byTag.rows[0].key === "live-check" && byTag.rows[0].costUsd >= 0.8, JSON.stringify(byTag).slice(0, 500));
+    const byUser = await call("get-usage-breakdown", { groupBy: "userId" });
+    check("get-usage-breakdown groups by user", byUser.rows.some((r) => r.key === ids.user), JSON.stringify(byUser).slice(0, 500));
+  }
+  const prices = await call("audit-model-prices");
+  check("audit-model-prices reads the price list and sees the priced model", prices.priceDefinitions > 50 && prices.models.some((m) => m.model === "gpt-4o-mini" && m.status === "ok"), JSON.stringify(prices).slice(0, 600));
   const scan = await call("scan-traces-for-policy-violations", { limit: 50 });
   check("scan finds the SSN in a child observation", scan.findings?.some((f) => f.traceId === ids.writer), JSON.stringify(scan).slice(0, 400));
 

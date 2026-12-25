@@ -512,6 +512,166 @@ export function dailyCostsFromMetricsV2(
     .map(([date, cost]) => ({ date, cost }));
 }
 
+/** What `get-usage-breakdown` can group by, and the Metrics API field behind each. */
+export const USAGE_DIMENSIONS = {
+  model: "providedModelName",
+  tag: "tags",
+  environment: "environment",
+  traceName: "traceName",
+  observationName: "name",
+  userId: "userId",
+  release: "release",
+} as const;
+export type UsageDimension = keyof typeof USAGE_DIMENSIONS;
+
+/** Builds a v2 metrics query for tokens and cost grouped by one dimension. */
+export function buildUsageBreakdownQuery(opts: {
+  range: TimeRange;
+  groupBy: UsageDimension;
+  tags?: string[];
+  environment?: string;
+  rowLimit?: number;
+}): string {
+  const filters: FilterCondition[] = [];
+  if (opts.tags && opts.tags.length > 0) {
+    filters.push({ type: "arrayOptions", column: "tags", operator: "any of", value: opts.tags });
+  }
+  if (opts.environment) {
+    filters.push({ type: "string", column: "environment", operator: "=", value: opts.environment });
+  }
+  return JSON.stringify({
+    view: "observations",
+    metrics: [
+      { measure: "count", aggregation: "count" },
+      { measure: "totalCost", aggregation: "sum" },
+      { measure: "inputTokens", aggregation: "sum" },
+      { measure: "outputTokens", aggregation: "sum" },
+      { measure: "totalTokens", aggregation: "sum" },
+    ],
+    dimensions: [{ field: USAGE_DIMENSIONS[opts.groupBy] }],
+    filters,
+    fromTimestamp: opts.range.fromTimestamp,
+    toTimestamp: opts.range.toTimestamp,
+    // Langfuse requires both for high-cardinality dimensions such as userId.
+    orderBy: [{ field: "sum_totalCost", direction: "desc" }],
+    config: { row_limit: opts.rowLimit ?? 1000 },
+  });
+}
+
+export interface UsageRow {
+  key: string;
+  observations: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
+/** Label for rows that carry no value for the dimension. */
+export const UNSET_KEY = "(none)";
+
+/**
+ * Turns v2 metrics rows into one row per key, largest cost first. Grouping by
+ * tag returns one row per tag combination, so each row is counted under every
+ * tag it carries; `tagPrefix` keeps only tags that start with it.
+ */
+export function usageRowsFromMetricsV2(
+  rows: Array<Record<string, unknown>>,
+  groupBy: UsageDimension,
+  tagPrefix?: string
+): UsageRow[] {
+  const byKey = new Map<string, UsageRow>();
+  for (const row of rows) {
+    for (const key of usageKeys(row[USAGE_DIMENSIONS[groupBy]], groupBy, tagPrefix)) {
+      addUsage(byKey, key, {
+        observations: row.count_count,
+        inputTokens: row.sum_inputTokens,
+        outputTokens: row.sum_outputTokens,
+        totalTokens: row.sum_totalTokens,
+        costUsd: row.sum_totalCost,
+      });
+    }
+  }
+  return sortUsage([...byKey.values()]);
+}
+
+/** The keys one metrics row counts under: each matching tag, or the single dimension value. */
+function usageKeys(raw: unknown, groupBy: UsageDimension, tagPrefix?: string): string[] {
+  if (groupBy !== "tag") {
+    return [typeof raw === "string" || typeof raw === "number" ? String(raw) || UNSET_KEY : UNSET_KEY];
+  }
+  const tags = [...new Set((Array.isArray(raw) ? raw : []).map(String))];
+  if (tagPrefix) return tags.filter((t) => t.startsWith(tagPrefix));
+  return tags.length > 0 ? tags : [UNSET_KEY];
+}
+
+function addUsage(byKey: Map<string, UsageRow>, key: string, add: Record<keyof Omit<UsageRow, "key">, unknown>): void {
+  const sum = byKey.get(key) ?? { key, observations: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 };
+  sum.observations += toNumber(add.observations);
+  sum.inputTokens += toNumber(add.inputTokens);
+  sum.outputTokens += toNumber(add.outputTokens);
+  sum.totalTokens += toNumber(add.totalTokens);
+  sum.costUsd += toNumber(add.costUsd);
+  byKey.set(key, sum);
+}
+
+/** Per-model usage from the legacy daily metrics of Langfuse v3. */
+export function usageRowsFromDailyMetricsV1(
+  days: Array<{ usage?: Array<Record<string, unknown>> | null }>
+): UsageRow[] {
+  const byKey = new Map<string, UsageRow>();
+  for (const day of days) {
+    for (const u of day.usage ?? []) {
+      addUsage(byKey, typeof u.model === "string" && u.model ? u.model : UNSET_KEY, {
+        observations: u.countObservations,
+        inputTokens: u.inputUsage,
+        outputTokens: u.outputUsage,
+        totalTokens: u.totalUsage,
+        costUsd: u.totalCost,
+      });
+    }
+  }
+  return sortUsage([...byKey.values()]);
+}
+
+function sortUsage(rows: UsageRow[]): UsageRow[] {
+  return rows
+    .map((r) => ({ ...r, costUsd: Number(r.costUsd.toFixed(6)) }))
+    .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens || a.key.localeCompare(b.key));
+}
+
+/** A Langfuse model price definition, as far as price matching needs it. */
+export interface ModelDefinition {
+  modelName?: string;
+  matchPattern?: string;
+  isLangfuseManaged?: boolean;
+}
+
+/**
+ * Finds the price definition Langfuse would use for a model name. Langfuse
+ * stores Postgres patterns; a leading `(?i)` becomes the JavaScript `i` flag.
+ * The project's own definitions win over the built-in ones. A pattern that
+ * JavaScript cannot compile is skipped.
+ */
+export function matchModelDefinition(
+  model: string,
+  definitions: ModelDefinition[]
+): ModelDefinition | undefined {
+  const ordered = [...definitions].sort(
+    (a, b) => Number(a.isLangfuseManaged ?? false) - Number(b.isLangfuseManaged ?? false)
+  );
+  return ordered.find((d) => {
+    const pattern = d.matchPattern;
+    if (!pattern || pattern.length > 500) return false;
+    const insensitive = pattern.startsWith("(?i)");
+    try {
+      return new RegExp(insensitive ? pattern.slice(4) : pattern, insensitive ? "i" : "").test(model);
+    } catch {
+      return false;
+    }
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Fetchers (I/O) - all route through registry.fetchWithFallback
 // ---------------------------------------------------------------------------

@@ -30,7 +30,7 @@ To re-run the verification checks at any time (works with `.env` or `infisical r
 ./scripts/smoke-test.sh
 ```
 
-## Tool Catalog (34 Tools + Native MCP Prompts + Resources)
+## Tool Catalog (36 Tools + Native MCP Prompts + Resources)
 
 | Category | Tools / Capabilities | Purpose |
 | --- | --- | --- |
@@ -43,7 +43,7 @@ To re-run the verification checks at any time (works with `.env` or `infisical r
 | **Evaluations** | `create-score`, `list-scores`, `list-score-configs`, `list-annotation-queues`, `add-to-annotation-queue`, `add-comment`, `audit-evaluator-drift` | Scores, ScoreConfig schemas, human review queues, comments, evaluator drift |
 | **Datasets** | `list-datasets`, `list-dataset-runs`, `promote-trace-to-dataset`, `run-dataset-experiment` | Regression datasets from production traces, experiment runs |
 | **Self-Hosted Ops** | `check-ai-gateway`, `audit-langfuse-health` | AI Gateway TLS/models and Langfuse config hygiene |
-| **Agent Governance** | `detect-agent-anomalies`, `analyze-reasoning-efficiency`, `forecast-spend-burn-rate`, `scan-traces-for-policy-violations`, `audit-cnsa2-posture`, `verify-audit-chain` | Loop/cost anomalies, policy scans, deployment crypto posture, audit log verification |
+| **Agent Governance** | `detect-agent-anomalies`, `analyze-reasoning-efficiency`, `forecast-spend-burn-rate`, `get-usage-breakdown`, `audit-model-prices`, `scan-traces-for-policy-violations`, `audit-cnsa2-posture`, `verify-audit-chain` | Loop/cost anomalies, usage and cost by client tag, model, environment or user, unpriced models, policy scans, deployment crypto posture, audit log verification |
 
 Write tools (`create-prompt`, `promote-prompt-label`, `create-score`, `add-to-annotation-queue`, `add-comment`, `promote-trace-to-dataset`, `run-dataset-experiment`) carry MCP `destructiveHint`/`idempotentHint` annotations, are removed by `MCP_READ_ONLY=true` and for OAuth callers without `mcp:write`, and can be gated behind human approval (see below). Read tools are annotated `readOnlyHint: true`.
 

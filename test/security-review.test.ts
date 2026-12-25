@@ -357,7 +357,7 @@ describe("H5: write approvals are minted out-of-band only", () => {
       const { tools } = await c.client.listTools();
       assert.equal(tools.some((t) => t.name === "request-write-approval"), false);
       assert.equal(JSON.stringify(tools).includes("request-write-approval"), false, "no stale references");
-      assert.equal(tools.length, 34);
+      assert.equal(tools.length, 36);
     } finally {
       await c.close();
     }

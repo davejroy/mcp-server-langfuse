@@ -194,6 +194,14 @@ export class LangfuseApi {
     return this.request("GET", `/api/public/score-configs/${seg(id)}`);
   }
 
+  /** Model price definitions (built-in and project-defined). */
+  modelsList(query: { page?: number; limit?: number }): Promise<{
+    data?: Array<{ modelName?: string; matchPattern?: string; isLangfuseManaged?: boolean }>;
+    meta?: { totalPages?: number };
+  }> {
+    return this.request("GET", "/api/public/models", { query });
+  }
+
   // --- Skills, annotation queues, comments ----------------------------------
 
   skillsList(query: Req<Sdk["skills"]["list"]>): Res<Sdk["skills"]["list"]> {

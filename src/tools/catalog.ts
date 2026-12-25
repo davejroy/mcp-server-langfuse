@@ -76,6 +76,8 @@ export const TOOL_CATALOG: Record<string, ToolMeta> = {
     access: "read",
   },
   "forecast-spend-burn-rate": { toolset: "governance", title: "Forecast spend", access: "read" },
+  "get-usage-breakdown": { toolset: "governance", title: "Usage and cost breakdown", access: "read" },
+  "audit-model-prices": { toolset: "governance", title: "Audit model prices", access: "read" },
   "scan-traces-for-policy-violations": {
     toolset: "governance",
     title: "Scan traces for PII and secrets",
