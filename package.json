@@ -1,37 +1,70 @@
 {
-  "name": "mcp-server-langfuse",
-  "version": "0.0.1",
-  "description": "A MCP Server for Langfuse Prompt Management",
-  "main": "index.js",
+  "name": "@davejroy/mcp-server-langfuse",
+  "version": "3.0.0",
+  "description": "Model Context Protocol (MCP) server for Langfuse prompt management, observability, evaluation, AI Gateway checks, and dataset automation across Claude, Claude Code, Codex, and ChatGPT.",
+  "main": "build/src/index.js",
   "type": "module",
   "bin": {
-    "mcp-server-langfuse": "./build/index.js"
+    "mcp-server-langfuse": "./build/src/index.js"
+  },
+  "engines": {
+    "node": ">=22.20.0"
   },
   "scripts": {
-    "build": "tsc && node -e \"require('fs').chmodSync('build/index.js', '755')\""
+    "build": "tsc && node -e \"require('fs').chmodSync('build/src/index.js', '755')\"",
+    "typecheck": "tsc --noEmit",
+    "start": "node ./build/src/index.js",
+    "start:http": "MCP_TRANSPORT=http node ./build/src/index.js",
+    "test": "npm run build && node --test build/test/*.test.js",
+    "test:coverage": "npm run build && node --test --enable-source-maps --experimental-test-coverage --test-coverage-exclude=\"**/test/**\" --test-coverage-lines=80 --test-coverage-branches=75 --test-coverage-functions=80 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=lcov.info build/test/*.test.js",
+    "lint": "tools/lint/node_modules/.bin/eslint -c tools/lint/eslint.config.js --suppressions-location tools/lint/suppressions.json src"
   },
   "files": [
-    "build"
+    "build/src",
+    "configs",
+    "README.md",
+    "CHANGELOG.md",
+    "MIGRATION.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "LICENSE"
   ],
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.5.0",
-    "langfuse": "^3.35.2",
-    "zod": "^3.24.2"
+    "@langfuse/client": "6.2.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^22.13.4",
-    "typescript": "^5.7.3"
+    "@types/node": "24.19.5",
+    "fast-check": "5.0.1",
+    "typescript": "7.1.2"
   },
   "repository": {
     "type": "git",
-    "url": "hu"
+    "url": "git+https://github.com/davejroy/mcp-server-langfuse.git"
   },
   "keywords": [
     "langfuse",
     "model-context-protocol",
-    "prompt",
-    "management"
+    "mcp",
+    "observability",
+    "prompt-management",
+    "ai-gateway",
+    "claude",
+    "codex",
+    "chatgpt"
   ],
-  "author": "marcklingen",
-  "license": "MIT"
+  "author": "davejroy",
+  "license": "MIT",
+  "homepage": "https://github.com/davejroy/mcp-server-langfuse#readme",
+  "bugs": {
+    "url": "https://github.com/davejroy/mcp-server-langfuse/issues"
+  },
+  "contributors": [
+    "marcklingen (original langfuse/mcp-server-langfuse)"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "mcpName": "io.github.davejroy/mcp-server-langfuse"
 }

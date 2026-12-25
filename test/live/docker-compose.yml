@@ -1,0 +1,86 @@
+# A throwaway Langfuse for scripts/live-langfuse.sh. Not a deployment example:
+# storage is a mock and nothing is kept. Only the web port is published, on loopback.
+# LANGFUSE_WEB_IMAGE, LANGFUSE_WORKER_IMAGE and the secrets come from that script.
+x-langfuse: &langfuse
+  depends_on:
+    postgres: { condition: service_healthy }
+    clickhouse: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    s3: { condition: service_started }
+
+x-env: &env
+  NEXTAUTH_URL: http://localhost:3000
+  NEXTAUTH_SECRET: ${LIVE_SECRET:?}
+  SALT: ${LIVE_SECRET:?}
+  ENCRYPTION_KEY: ${LIVE_SECRET:?}
+  TELEMETRY_ENABLED: "false"
+  DATABASE_URL: postgresql://postgres:${LIVE_SECRET:?}@postgres:5432/postgres
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: clickhouse
+  CLICKHOUSE_PASSWORD: ${LIVE_SECRET:?}
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_AUTH: ${LIVE_SECRET:?}
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: mock
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: mock
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://s3:9090
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+  LANGFUSE_INIT_ORG_ID: live
+  LANGFUSE_INIT_ORG_NAME: live
+  LANGFUSE_INIT_PROJECT_ID: live
+  LANGFUSE_INIT_PROJECT_NAME: live
+  LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:?}
+  LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY:?}
+
+services:
+  langfuse-web:
+    <<: *langfuse
+    image: ${LANGFUSE_WEB_IMAGE:?}
+    environment: *env
+    ports: ["127.0.0.1:${LIVE_PORT:-3000}:3000"]
+
+  langfuse-worker:
+    <<: *langfuse
+    image: ${LANGFUSE_WORKER_IMAGE:?}
+    environment: *env
+
+  postgres:
+    image: postgres:17.12@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+    environment:
+      POSTGRES_PASSWORD: ${LIVE_SECRET:?}
+      TZ: UTC
+      PGTZ: UTC
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 30
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.3.62.3@sha256:de3e47c64078aa196dae2349e048fc98ba81947f651f5c20e06e46baea8ae40a
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: ${LIVE_SECRET:?}
+    healthcheck:
+      test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:7.4.12@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
+    command: ["--requirepass", "${LIVE_SECRET:?}", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+  s3:
+    image: adobe/s3mock@sha256:ab01a6946750f451ca215a47e91030695b260e4003b8a5a6201d25029b8fca92
+    environment:
+      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: langfuse

@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "langfuse": {
+      "command": "node",
+      "args": ["/ABSOLUTE/PATH/TO/mcp-server-langfuse/build/src/index.js"],
+      "env": {
+        "LANGFUSE_PUBLIC_KEY": "pk-lf-...",
+        "LANGFUSE_SECRET_KEY": "sk-lf-...",
+        "LANGFUSE_BASEURL": "https://langfuse.yourdomain.com",
+        "LANGFUSE_AI_GATEWAY_PUBLIC_URL": "https://gateway.yourdomain.com",
+        "LANGFUSE_GATEWAY_KEY": "",
+        "LANGFUSE_DEFAULT_LABEL": "production",
+        "LANGFUSE_CACHE_TTL_SECONDS": "60",
+        "MCP_TRANSPORT": "stdio"
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "lint",
+  "private": true,
+  "type": "module",
+  "description": "SonarQube's JavaScript/TypeScript rules, kept apart because typescript-eslint does not support the TypeScript version the server builds with.",
+  "devDependencies": {
+    "eslint": "10.17.0",
+    "eslint-plugin-sonarjs": "4.2.3",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.77.0"
+  }
+}

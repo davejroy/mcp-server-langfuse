@@ -1,0 +1,26 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.davejroy/mcp-server-langfuse",
+  "title": "Langfuse MCP Server (hardened)",
+  "description": "Langfuse prompts, traces, scores, datasets and governance checks, with human approval for writes.",
+  "version": "3.0.0",
+  "repository": {
+    "url": "https://github.com/davejroy/mcp-server-langfuse",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@davejroy/mcp-server-langfuse",
+      "version": "3.0.0",
+      "runtimeHint": "npx",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        { "name": "LANGFUSE_BASEURL", "description": "URL of your Langfuse, e.g. https://cloud.langfuse.com.", "isRequired": false },
+        { "name": "LANGFUSE_PUBLIC_KEY", "description": "Langfuse project public key.", "isRequired": true },
+        { "name": "LANGFUSE_SECRET_KEY", "description": "Langfuse project secret key.", "isRequired": true, "isSecret": true },
+        { "name": "MCP_READ_ONLY", "description": "Set to true to remove every write tool.", "isRequired": false }
+      ]
+    }
+  ]
+}
