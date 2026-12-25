@@ -331,7 +331,7 @@ export async function verifyHttpAuth(
   const allowedAlgs = config.allowedAlgs ?? Object.keys(JWT_ALGS);
 
   /** Applies claim and scope checks to a payload whose signature is settled. */
-  const grant = (claims: Record<string, unknown>, prefix: string): HttpAuthResult => {
+  const acceptClaims = (claims: Record<string, unknown>, prefix: string): HttpAuthResult => {
     if (!validateJwtClaims(claims, config)) return denied;
     const access = accessFromScopes(extractScopes(claims), config.requireScopes ?? true);
     if (!access) return { ...denied, insufficientScope: true };
@@ -345,7 +345,7 @@ export async function verifyHttpAuth(
       const keys = await fetchJwks(config.oauthJwksUri, kid);
       for (const jwk of kid === undefined ? keys : keys.filter((k) => k.kid === kid)) {
         const res = verifyJwtSignatureWithJwk(token, jwk, allowedAlgs);
-        if (res.valid && res.payload) return grant(res.payload, "jwks");
+        if (res.valid && res.payload) return acceptClaims(res.payload, "jwks");
       }
     } catch {
       // Key set unavailable: fail closed.
@@ -355,7 +355,7 @@ export async function verifyHttpAuth(
 
   if (config.trustProxyJwt && allowedAlgs.includes(String(header.alg))) {
     const claims = decodeSegment(parts[1]);
-    if (claims) return grant(claims, "oauth");
+    if (claims) return acceptClaims(claims, "oauth");
   }
   return denied;
 }
